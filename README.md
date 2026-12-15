@@ -27,9 +27,13 @@ MXY 是一个装在你手机里的 AI 助手。你跟它说话，它能读你的
 
 最早是看到一个宣传视频在推 DSH Go。用了一段时间，感觉它提示词塞得很满、很费钱，而且它是个 APK，能改的地方有限。后来我在 Termux 里套壳部署了 DSH 本体 —— 这两个都很吃内存，手机上跑着难受。
 
-再后来接触到 Pi Agent，用了一会儿就想：能不能自己做一个？
+用着用着就想：能不能自己改一个出来。
 
-于是我让 AI 动手，从内核开始一层层改。前几版经常被 AI 改崩 —— 它改完自己，程序就跑不起来了，只能一点一点回退。这个反复踩坑的过程，反而是这个项目最真实的部分。现在的 MXY 能在改崩之后回到上一个版本：源码进了 Git，每次发版打一个标签，出问题就退回去。
+最开始的做法是直接动内核 —— 让 AI 一层层往里加东西、改结构。它改完自己就跑不起来，回退来回折腾也理不清 —— 这条路走不下去。
+
+于是我去问 AI：手机上想自己写一个 Agent，有没有现成的小底座。这才知道 C-Agent —— 用 C 写、代码量小、结构清楚，适合当起点。我让 AI 先把 C-Agent 这套内核立起来，能跑通一轮对话；然后再拿 Pi Agent 那套设计往上借 ——「提示词即配置、工具即数据」、工具表、Skill、工作区约定，都是那会儿学的。两条线合起来，才到现在这个样子。
+
+反复踩坑这件事，反而是这个项目最真实的部分。现在的 MXY 能在改崩之后回到上一个版本：源码进了 Git，每次发版打一个标签，出问题就退回去。
 
 这个项目全程由 AI 写代码、我自己定方向和验收。它存在的意义不是证明谁会写 C，而是证明一件事：一个不懂编程的人，只要有靠谱的 AI 和一套能自检、能回滚的流程，也能维护一个真正在用的软件。
 
@@ -154,7 +158,7 @@ git clone https://github.com/mxy3096316568-lgtm/mxy-agent.git
 cd mxy-agent
 ```
 
-仓库只有源码，约 1 MB。装机包里的离线二进制（预编译 Python、bili 压缩代理，共 40 多 MB）不进仓库，需要的话得自己打 —— 不做也不影响核心功能，下面会说明。
+仓库只有源码，约 1 MB。装机包里的离线二进制（预编译 Python、bili 压缩代理，共 40 多 MB）不进仓库 —— 不做也不影响核心功能。压缩代理可以去 Release 下载，第 8.8 节写清楚了。
 
 ### 8.4 编译
 
@@ -219,19 +223,107 @@ mxy
 
 直接进对话。想省 token 可以先 `mxy --自检` 看配置和依赖有没有问题，`mxy --工具` 列全部工具。
 
-### 8.8 哪些东西会自动跳过
+### 8.8 可选的压缩加速：billion-context
 
-源码仓库不含装机包里的离线 payload（体积太大），影响只有这些：
+跑久了以后，一段对话能涨到几十万 token，每次请求都要整段重发。billion-context 是一个夹在 MXY 和模型接口之间的本地代理，它把老对话折叠成摘要 —— 而且只替换中间那一段，前面的前缀不动，服务端缓存还能命中。
+
+它不是 MXY 的一部分，是第三方开源项目 [ranxianglei/billion-context](https://github.com/ranxianglei/billion-context)（MIT）。它用 Node 写，所以离线包里连带了一份 node 本体和几个 .so。
+
+MXY 这边已经把接口留好了：
+
+| 层 | 在哪 | 干什么 |
+|---|---|---|
+| 内核 | `src/core.c:319`「本地代理自启」 | 启动时发现 `ENDPOINT` 指向 `127.0.0.1:端口`，先探端口，没在听就自己跑 `~/bili/启动.sh` 拉起来 |
+| 部署脚本 | `deploy.sh:629` | 找到离线包就解包、生成配置、起代理、改 `ENDPOINT`，一次做完 |
+
+**第一步：下载离线包**
+
+仓库里没有这个 33 MB 的包（`pkg/` 不进 git），去 Release 拿：
+
+```bash
+mkdir -p ~/bili-src
+curl -L -o ~/bili-src/bili-payload.tar.gz \
+  https://github.com/mxy3096316568-lgtm/mxy-agent/releases/download/8.4.47/bili-payload.tar.gz
+```
+
+也可以从上游自己构建（clone 后 `npm i && npm run build`），但包的目录结构得对上：`bili/bin/node`、`bili/lib/*.so`、`bili/app/billion-context/dist/index.js`、`bili/启动.sh`、`bili/生成配置.sh`。
+
+**第二步：让 deploy.sh 装它**
+
+`deploy.sh` 找离线包的顺序是（`deploy.sh:632`）：
+
+```
+$PKG_DIR/pkg/bili-payload.tar.gz                      ← 完整装机包里自带
+$WORKSPACE/自动化/bili/bili-payload.tar.gz            ← 放在工作区
+$HOME/bili-src/bili-payload.tar.gz                    ← 放在家目录（上一步用的这个）
+```
+
+三个位置任选其一，然后重跑一遍部署：
+
+```bash
+cd ~/mxy-agent
+bash deploy.sh --工作区 /sdcard/MXY
+```
+
+工作区里已有的东西不会被覆盖，只是把代理补装上去。跑完会看到：
+
+```
+━━ 压缩代理 billion-context ━━
+找到 payload：/data/data/com.termux/files/home/bili-src/bili-payload.tar.gz
+解包到 /data/data/com.termux/files/home/bili ...
+node v22.x.x 就绪
+bili 配置已生成
+代理运行中（127.0.0.1:8787）
+```
+
+**第三步：确认接管了**
+
+`deploy.sh:675` 装好就默认接管 —— 它会把 `配置/config.txt` 的 `ENDPOINT` 改成 `http://127.0.0.1:8787/v1`，原值备份成 `config.txt.bili-备份`。
+
+```bash
+grep ENDPOINT /sdcard/MXY/配置/config.txt
+```
+
+看到 8787 就对了。之后正常 `mxy` 启动，请求会先过代理。
+
+**日常维护**
+
+```bash
+bash ~/bili/启动.sh            # 启动（幂等，已在跑会直接返回）
+bash ~/bili/启动.sh --状态      # 看 pid 和健康检查
+bash ~/bili/启动.sh --停止
+tail -f ~/.local/state/billion-context/bili.log
+```
+
+MXY 自己也会在启动时探端口并拉起它（`src/core.c:428`），所以一般不用管。
+
+**不想要了**
+
+```bash
+bash 自动化/bili/部署.sh --卸载    # 停掉 + 删 ~/bili，保留配置备份
+cp /sdcard/MXY/配置/config.txt.bili-备份 /sdcard/MXY/配置/config.txt   # 恢复直连
+```
+
+也可以只还原 ENDPOINT 不卸载：`bash 自动化/bili/生成配置.sh --还原`。
+
+**注意**
+
+- 代理没起来时 MXY 连不上（`ENDPOINT` 指着它），会报 `Failed to connect`。先 `bash ~/bili/启动.sh`。
+- 它会多注入 6 个压缩工具，工具表大约多 18 KB —— 也就是每轮多花一点输入，换来老对话自动折叠。短会话未必划算。
+
+### 8.9 哪些东西会自动跳过
+
+源码仓库不含装机包里的三个离线 payload（体积太大），影响只有这些：
 
 | 缺的东西 | 后果 | 怎么办 |
 |---|---|---|
 | `pkg/py-payload.tar.gz` | 不上离线 Python | 第 8.2 步已经 `pkg install python`，无影响 |
 | `pkg/api-payload.tar.gz` | 不上离线 termux-api | 同上，已装 |
-| `pkg/bili-payload.tar.gz` | 跳过 billion-context 压缩代理 | 用不了 `bili` 模型，普通 OpenAI 兼容接口照常用；会打印一条 `!` 警告 |
+| `pkg/bili-payload.tar.gz` | 跳过压缩代理，`deploy.sh` 打印一条 `!` 警告 | 想要就按 8.8 从 Release 下，不影响正常对话 |
 
 所以照上面步骤走，三条都不会拦住你。
 
-### 8.9 常见问题
+### 8.10 常见问题
 
 **`bash: build.sh: No such file`**
 没 `cd` 进仓库目录。`build.sh` 得在源码根目录跑。
@@ -248,7 +340,7 @@ mxy
 **`/sdcard` 写不进去**
 `termux-setup-storage` 没跑，或权限被系统撤了。重跑一次。
 
-### 8.10 装完之后常用命令
+### 8.11 装完之后常用命令
 
 ```bash
 mxy                     # 进对话
@@ -308,10 +400,11 @@ mxy-src/
 
 ## 10. 致谢与来源
 
-这个项目的框架设计参考了两个开源项目，也继续用着它们的思路：
+这个项目的框架设计参考了下面几个开源项目，也继续用着它们的思路：
 
-- **[Pi Agent](https://github.com/badlogic/pi-mono)** —— 「提示词即配置、工具即数据」的骨架，工具表、Skill、工作区约定都从这里来的灵感。
-- **[C-Agent](https://github.com/rorikonn/C-Agent)** —— C 语言实现 Agent 循环的参考，证明了这条路可行。
+- **[C-Agent](https://github.com/rorikonn/C-Agent)** —— 底座。MXY 的第一版内核就是照它立起来的：C 语言、小代码量、一个清楚的主循环。
+- **[Pi Agent](https://github.com/badlogic/pi-mono)** —— 往上借的设计。底座跑通之后，「提示词即配置、工具即数据」这套骨架、工具表、Skill、工作区约定，都是从这儿学的。
+- **[billion-context](https://github.com/ranxianglei/billion-context)** —— 可选的压缩加速代理（MIT）。MXY 在 `src/core.c:319` 留了自启接口，`deploy.sh:629` 负责装它，用法见第 8.8 节。
 
 再往前追，最初让我知道「AI 可以自己动手」的，是 **DSH**（DeepSeek Helper）系列的 Go 版本。这个项目一开始只是想在手机上把它跑起来。
 
