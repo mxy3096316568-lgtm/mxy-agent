@@ -116,26 +116,161 @@ APK 装上去就固化了，改一行代码要走「改源码 → 编译 → 签
 6. **没有插件生态**。工具包和技能都是我自己写给自己用的，别人要扩展只能照着文档来。
 7. **文档偏中文、偏口语**。这套东西的设计初衷是「一个人用着顺手」，不是「给社区维护」，所以接口文档写得不严谨。
 
-## 8. 快速开始
+## 8. 从零装到能跑
 
-前提：一台安卓手机，装好 Termux（F-Droid 版，别用 Play 商店那版）。不需要 root。
+一台安卓手机 + Termux 就够了，不需要 root、不需要电脑。
+
+> **重要**：Termux 必须从 [F-Droid](https://f-droid.org/packages/com.termux/) 或 [GitHub Releases](https://github.com/termux/termux-app/releases) 装。
+> Google Play 上那个早就停止更新了，装完一堆命令跑不了。
+> 另外再装一个同来源的 **Termux:API** 应用（发通知、读剪贴板要用，不装也能跑，只是这些工具失效）。
+
+### 8.1 给 Termux 文件权限
+
+打开 Termux，第一件事：
 
 ```bash
-# 1. 编译（安装包自带编译器；手动编译需要 tcc / clang / gcc 之一）
+termux-setup-storage
+```
+
+弹窗点「允许」。这样程序才能读写 `/sdcard`。
+
+### 8.2 装依赖
+
+```bash
+pkg update
+pkg install -y clang curl git python termux-api
+```
+
+- `clang` —— 编译器，编译内核用（`build.sh` 也认 tcc / gcc）
+- `curl` —— 程序调模型接口全靠它
+- `git` —— 拉源码
+- `python3` —— 记账、天气播报、打包脚本用
+- `termux-api` —— 命令行工具（`termux-notification` 那些），**要配合前面装的 Termux:API 应用**
+
+### 8.3 拿源码
+
+```bash
+git clone https://github.com/mxy3096316568-lgtm/mxy-agent.git
+cd mxy-agent
+```
+
+仓库只有源码，约 1 MB。装机包里的离线二进制（预编译 Python、bili 压缩代理，共 40 多 MB）不进仓库，需要的话得自己打 —— 不做也不影响核心功能，下面会说明。
+
+### 8.4 编译
+
+```bash
 bash build.sh
+```
 
-# 2. 建工作区 + 生成配置
-bash deploy.sh
-#   或指定位置：bash deploy.sh --工作区 /sdcard/MXY
+十几秒出结果，产物是当前目录下的 `mxy`（约 434 KB），同时会装到 `$PREFIX/bin/mxy`。
 
-# 3. 填配置（必改 API_KEY / ENDPOINT / MODEL）
+编译失败先看它打印的编译器版本和错误行，最常见的原因是 Termux 包没更新（`pkg upgrade`）。
+
+### 8.5 部署
+
+```bash
+bash deploy.sh --工作区 /sdcard/MXY
+```
+
+`--工作区` 是程序放文件的地方，不写默认也是 `/sdcard/MXY`。这一步会：
+
+- 建好目录：`01-源码 02-文档 03-临时 04-成品 05-交接 配置 skills plugins 工具包 .会话`
+- 铺一份工作区种子：提示词、规则、技能、说明文档的初始版本
+- 接线：钩子、启动器、定时任务
+- 装 `termux-api` 命令行（如果还没装）
+
+有东西装不上会打印 `!` 警告并继续，不中断。
+
+### 8.6 填配置（必做）
+
+```bash
 mxy --配置
+```
 
-# 4. 开始用
+至少改这三行，仓库里留的是占位符：
+
+```
+API_KEY  = sk-你的密钥
+ENDPOINT = https://你的服务商地址/v1
+MODEL    = 模型名
+```
+
+`ENDPOINT` 要任何 **OpenAI 兼容**接口都行：官方、中转、自建都算。填完 `Esc` 保存。
+
+也可以直接编辑 `配置/config.txt` 和 `配置/提示词.md`：
+
+| 文件 | 管什么 |
+|---|---|
+| `配置/config.txt` | 密钥、地址、模型名、轮次上限、压缩阈值 |
+| `配置/提示词.md` | AI 是谁、什么性格 |
+| `配置/规则.md` | AI 怎么做事的硬规则 |
+| `配置/工作区.txt` | 目录说明，AI 靠它知道文件该放哪 |
+| `配置/压缩.md` | 上下文压缩策略 |
+| `配置/界面.txt` | 终端配色 |
+| `配置/plan.md` | `/plan` 目标模式用的提示词 |
+
+全部是纯文本，改完存盘，**下一条消息就生效**，不用重启。
+
+### 8.7 跑起来
+
+```bash
 mxy
 ```
 
-第一条命令跑完，`mxy` 就在 `PATH` 里了。配置里的三项填你自己的服务商就行，任何 OpenAI 兼容接口都可以。
+直接进对话。想省 token 可以先 `mxy --自检` 看配置和依赖有没有问题，`mxy --工具` 列全部工具。
+
+### 8.8 哪些东西会自动跳过
+
+源码仓库不含装机包里的离线 payload（体积太大），影响只有这些：
+
+| 缺的东西 | 后果 | 怎么办 |
+|---|---|---|
+| `pkg/py-payload.tar.gz` | 不上离线 Python | 第 8.2 步已经 `pkg install python`，无影响 |
+| `pkg/api-payload.tar.gz` | 不上离线 termux-api | 同上，已装 |
+| `pkg/bili-payload.tar.gz` | 跳过 billion-context 压缩代理 | 用不了 `bili` 模型，普通 OpenAI 兼容接口照常用；会打印一条 `!` 警告 |
+
+所以照上面步骤走，三条都不会拦住你。
+
+### 8.9 常见问题
+
+**`bash: build.sh: No such file`**
+没 `cd` 进仓库目录。`build.sh` 得在源码根目录跑。
+
+**编译报一堆头文件错误**
+`pkg upgrade` 后再试。Termux 的包版本对不上时会这样。
+
+**能进对话但一说话就报错**
+90% 是配置。`mxy --配置` 看 `API_KEY` / `ENDPOINT` / `MODEL` 三行：地址要带 `/v1`，密钥不能有空格，模型名拼写对。
+
+**发通知没反应**
+确认装了 **Termux:API 应用**（不只是 `termux-api` 命令行包），并且给了它通知权限。
+
+**`/sdcard` 写不进去**
+`termux-setup-storage` 没跑，或权限被系统撤了。重跑一次。
+
+### 8.10 装完之后常用命令
+
+```bash
+mxy                     # 进对话
+mxy -p "一句话"          # 单次提问，不进交互
+mxy --配置               # 改密钥/模型
+mxy --工具               # 列全部工具和参数
+mxy --接口               # 看接口清单
+mxy --自检               # 检查环境和配置
+mxy --工作区 /sdcard/MXY  # 换工作区
+mxy --内核               # 内核信息
+mxy -v                   # 版本
+```
+
+改内核之后重新装：
+
+```bash
+cd mxy-agent
+bash build.sh            # 编译（产物直接覆盖 $PREFIX/bin/mxy）
+bash deploy.sh --update  # 只更新程序，不动工作区文件
+```
+
+> `deploy.sh` 不带 `--update` 会重铺种子文件。已经改过的 `配置/*` 不会被覆盖（只补缺），但 `skills/` 和脚本类文件如果模板更新了会留一份 `.bak` 再覆盖。
 
 ## 9. 目录结构
 
