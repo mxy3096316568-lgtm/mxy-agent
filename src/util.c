@@ -1,0 +1,654 @@
+/*
+ * util.c —— 通用工具实现
+ */
+
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include "util.h"
+
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+
+/* ============================================================
+ * 动态字符串
+ * ============================================================ */
+
+void sb_init(StrBuf *sb) {
+    sb->data = NULL;
+    sb->len = 0;
+    sb->cap = 0;
+}
+
+void sb_free(StrBuf *sb) {
+    free(sb->data);
+    sb->data = NULL;
+    sb->len = 0;
+    sb->cap = 0;
+}
+
+void sb_clear(StrBuf *sb) {
+    sb->len = 0;
+    if (sb->data) sb->data[0] = '\0';
+}
+
+void sb_reserve(StrBuf *sb, size_t need) {
+    if (sb->cap >= need) return;
+    size_t cap = sb->cap ? sb->cap : 128;
+    while (cap < need) cap *= 2;
+    char *p = realloc(sb->data, cap);
+    if (!p) {
+        fprintf(stderr, "内存不够了\n");
+        exit(1);
+    }
+    sb->data = p;
+    sb->cap = cap;
+    if (sb->len == 0) sb->data[0] = '\0';
+}
+
+void sb_append_len(StrBuf *sb, const char *s, size_t n) {
+    if (!s || n == 0) return;
+    sb_reserve(sb, sb->len + n + 1);
+    memcpy(sb->data + sb->len, s, n);
+    sb->len += n;
+    sb->data[sb->len] = '\0';
+}
+
+void sb_append(StrBuf *sb, const char *s) {
+    if (s) sb_append_len(sb, s, strlen(s));
+}
+
+void sb_append_char(StrBuf *sb, char c) {
+    sb_reserve(sb, sb->len + 2);
+    sb->data[sb->len++] = c;
+    sb->data[sb->len] = '\0';
+}
+
+void sb_printf(StrBuf *sb, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    char tmp[2048];
+    int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+
+    if ((size_t)n < sizeof(tmp)) {
+        sb_append_len(sb, tmp, (size_t)n);
+        return;
+    }
+    /* 超长了，按需要的长度再格式化一次 */
+    char *big = malloc((size_t)n + 1);
+    if (!big) return;
+    va_start(ap, fmt);
+    vsnprintf(big, (size_t)n + 1, fmt, ap);
+    va_end(ap);
+    sb_append_len(sb, big, (size_t)n);
+    free(big);
+}
+
+char *sb_take(StrBuf *sb) {
+    char *p = sb->data;
+    sb->data = NULL;
+    sb->len = 0;
+    sb->cap = 0;
+    return p ? p : str_dup("");
+}
+
+/* ============================================================
+ * 文件
+ * ============================================================ */
+
+char *read_file_limited(const char *path, size_t max_bytes,
+                        size_t *out_len, int *truncated) {
+    if (out_len) *out_len = 0;
+    if (truncated) *truncated = 0;
+
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+
+    StrBuf sb;
+    sb_init(&sb);
+
+    char buf[8192];
+    size_t left = max_bytes;
+    while (left > 0) {
+        size_t want = left < sizeof(buf) ? left : sizeof(buf);
+        size_t n = fread(buf, 1, want, f);
+        if (n > 0) {
+            sb_append_len(&sb, buf, n);
+            left -= n;
+        }
+        if (n < want) {
+            if (ferror(f)) {
+                sb_free(&sb);
+                fclose(f);
+                return NULL;
+            }
+            break;
+        }
+    }
+
+    /* Probe one byte only: detect truncation without loading the rest. */
+    if (left == 0) {
+        int c = fgetc(f);
+        if (c != EOF) {
+            if (truncated) *truncated = 1;
+        } else if (ferror(f)) {
+            sb_free(&sb);
+            fclose(f);
+            return NULL;
+        }
+    }
+
+    if (fclose(f) != 0) {
+        sb_free(&sb);
+        return NULL;
+    }
+    if (out_len) *out_len = sb.len;
+    return sb_take(&sb);
+}
+
+char *read_file(const char *path, size_t *out_len) {
+    return read_file_limited(path, (size_t)-1, out_len, NULL);
+}
+
+int write_file(const char *path, const char *content) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    size_t n = content ? strlen(content) : 0;
+    if (n && fwrite(content, 1, n, f) != n) {
+        int saved = errno;
+        fclose(f);
+        errno = saved;
+        return -1;
+    }
+    return fclose(f) == 0 ? 0 : -1;
+}
+
+int file_exists(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+int dir_exists(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+int mkdir_p(const char *path) {
+    if (!path || !*path) return -1;
+    if (dir_exists(path)) return 0;
+    char *tmp = str_dup(path);
+    if (!tmp) return -1;
+    size_t len = strlen(tmp);
+
+    /* 去掉结尾的斜杠 */
+    while (len > 1 && tmp[len - 1] == '/') tmp[--len] = '\0';
+
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = '\0';
+        if (mkdir(tmp, 0755) != 0 && errno != EEXIST) {
+            free(tmp);
+            return -1;
+        }
+        *p = '/';
+    }
+    int rc = (mkdir(tmp, 0755) == 0 || errno == EEXIST) ? 0 : -1;
+    free(tmp);
+    return rc;
+}
+
+long file_mtime(const char *path) {
+    struct stat st;
+    if (stat(path, &st) != 0) return 0;
+    return (long)st.st_mtime;
+}
+
+/* ============================================================
+ * 字符串
+ * ============================================================ */
+
+char *base64_encode(const unsigned char *data, size_t len) {
+    static const char 表[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    if (!data && len) return NULL;
+    if (len > ((size_t)-1 - 2) / 4 * 3) return NULL;
+    size_t out_len = (len + 2) / 3 * 4;
+    char *out = malloc(out_len + 1);
+    if (!out) return NULL;
+    size_t i = 0, o = 0;
+    while (i + 3 <= len) {
+        unsigned v = ((unsigned)data[i] << 16) | ((unsigned)data[i+1] << 8) | data[i+2];
+        out[o++] = 表[(v >> 18) & 63]; out[o++] = 表[(v >> 12) & 63];
+        out[o++] = 表[(v >> 6) & 63];  out[o++] = 表[v & 63];
+        i += 3;
+    }
+    if (i < len) {
+        unsigned v = (unsigned)data[i] << 16;
+        int 剩 = (int)(len - i);
+        if (剩 == 2) v |= (unsigned)data[i+1] << 8;
+        out[o++] = 表[(v >> 18) & 63]; out[o++] = 表[(v >> 12) & 63];
+        out[o++] = 剩 == 2 ? 表[(v >> 6) & 63] : '=';
+        out[o++] = '=';
+    }
+    out[o] = '\0';
+    return out;
+}
+
+char *str_dup(const char *s) {
+    if (!s) return NULL;
+    size_t n = strlen(s);
+    char *p = malloc(n + 1);
+    if (!p) return NULL;
+    memcpy(p, s, n + 1);
+    return p;
+}
+
+char *str_dup_n(const char *s, size_t n) {
+    char *p = malloc(n + 1);
+    if (!p) return NULL;
+    memcpy(p, s, n);
+    p[n] = '\0';
+    return p;
+}
+
+char *str_trim_inplace(char *s) {
+    if (!s) return s;
+    char *p = s;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (p != s) memmove(s, p, strlen(p) + 1);
+    size_t len = strlen(s);
+    while (len > 0 && isspace((unsigned char)s[len - 1])) s[--len] = '\0';
+    return s;
+}
+
+int str_starts(const char *s, const char *prefix) {
+    if (!s || !prefix) return 0;
+    return strncmp(s, prefix, strlen(prefix)) == 0;
+}
+
+int str_ends(const char *s, const char *suffix) {
+    if (!s || !suffix) return 0;
+    size_t ls = strlen(s), lf = strlen(suffix);
+    if (lf > ls) return 0;
+    return strcmp(s + ls - lf, suffix) == 0;
+}
+
+int str_ieq(const char *a, const char *b) {
+    if (!a || !b) return a == b;
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
+        a++; b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+char *str_lower_dup(const char *s) {
+    if (!s) return NULL;
+    char *p = str_dup(s);
+    for (char *q = p; *q; q++) *q = (char)tolower((unsigned char)*q);
+    return p;
+}
+
+char *sh_quote(const char *s) {
+    if (!s) s = "";
+    StrBuf sb;
+    sb_init(&sb);
+    sb_append_char(&sb, '\'');
+    for (const char *p = s; *p; p++) {
+        if (*p == '\'') sb_append(&sb, "'\\''");
+        else sb_append_char(&sb, *p);
+    }
+    sb_append_char(&sb, '\'');
+    return sb_take(&sb);
+}
+
+static int curl_能跑(const char *path) {
+    if (!path || !*path) return 0;
+    char *q = sh_quote(path);
+    StrBuf cmd;
+    sb_init(&cmd);
+    sb_printf(&cmd, "%s --version >/dev/null 2>&1", q);
+    free(q);
+    int rc = system(cmd.data ? cmd.data : "");
+    sb_free(&cmd);
+    return rc == 0;
+}
+
+const char *find_curl(const char *override) {
+    static char 选中的[512];
+
+    if (override && *override) {
+        snprintf(选中的, sizeof(选中的), "%s", override);
+        return 选中的;
+    }
+    if (选中的[0]) return 选中的;
+
+    const char *候选[7];
+    int n = 0;
+    char prefix_path[512], private_path[512];
+    const char *prefix = getenv("PREFIX");
+    if (!prefix || !*prefix) prefix = "/data/data/com.termux/files/usr";
+    if (*prefix) {
+        snprintf(prefix_path, sizeof(prefix_path), "%s/bin/curl", prefix);
+       候选[n++] = prefix_path;
+    }
+   候选[n++] = "curl";
+    snprintf(private_path, sizeof(private_path), "%s/libexec/mxy-curl-8.4.12/run", prefix);
+    候选[n++] = private_path;
+   候选[n++] = "/usr/bin/curl";
+   候选[n++] = "/bin/curl";
+   候选[n++] = "/data/data/com.termux/files/usr/bin/curl";
+   候选[n++] = "/system/bin/curl";
+
+    for (int i = 0; i < n; i++) {
+        if (curl_能跑(候选[i])) {
+            snprintf(选中的, sizeof(选中的), "%s", 候选[i]);
+            return 选中的;
+        }
+    }
+    选中的[0] = '\0';
+    return 选中的;
+}
+
+char *strip_html_comments(const char *s) {
+    if (!s) return str_dup("");
+    StrBuf sb;
+    sb_init(&sb);
+    const char *p = s;
+    while (*p) {
+        const char *open = strstr(p, "<!--");
+        if (!open) { sb_append(&sb, p); break; }
+        sb_append_len(&sb, p, (size_t)(open - p));
+        const char *close = strstr(open + 4, "-->");
+        if (!close) break;                 /* 没闭合就当作后面全是注释 */
+        p = close + 3;
+    }
+    return sb_take(&sb);
+}
+
+char *utf8_truncate_dup(const char *s, size_t max_bytes) {
+    if (!s) return str_dup("");
+    size_t n = strlen(s);
+    if (n > max_bytes) n = utf8_safe_len(s, max_bytes);
+    return str_dup_n(s, n);
+}
+
+char *str_replace_all(const char *s, const char *from, const char *to) {
+    if (!s || !from || !*from) return str_dup(s ? s : "");
+    StrBuf sb;
+    sb_init(&sb);
+    size_t flen = strlen(from);
+    const char *p = s;
+    const char *hit;
+    while ((hit = strstr(p, from)) != NULL) {
+        sb_append_len(&sb, p, (size_t)(hit - p));
+        sb_append(&sb, to ? to : "");
+        p = hit + flen;
+    }
+    sb_append(&sb, p);
+    return sb_take(&sb);
+}
+
+/* ============================================================
+ * 路径
+ * ============================================================ */
+
+char *path_join(const char *a, const char *b) {
+    if (!a) a = "";
+    if (!b) b = "";
+    StrBuf sb;
+    sb_init(&sb);
+    sb_append(&sb, a);
+    size_t la = strlen(a);
+    if (la > 0 && a[la - 1] != '/' && *b) sb_append_char(&sb, '/');
+    sb_append(&sb, b);
+    return sb_take(&sb);
+}
+
+char *path_expand_home(const char *p) {
+    if (!p) return NULL;
+    if (p[0] != '~') return str_dup(p);
+    const char *home = getenv("HOME");
+    if (!home) home = ".";
+    StrBuf sb;
+    sb_init(&sb);
+    sb_append(&sb, home);
+    sb_append(&sb, p + 1);
+    return sb_take(&sb);
+}
+
+/* 目录存在、而且真的能写 */
+static int 可写目录(const char *d) {
+    return d && *d && dir_exists(d) && access(d, W_OK | X_OK) == 0;
+}
+
+/*
+ * 临时文件路径。
+ *
+ * 以前写死 /tmp，在 Termux 里根本不存在这个目录，于是每次发消息都报
+ * 「写临时文件失败」。现在按顺序试，第一个能写的就用：
+ *
+ *   $TMPDIR            Termux 默认就是 $PREFIX/tmp
+ *   $PREFIX/tmp        Termux 前缀
+ *   /tmp               普通 Linux、proot
+ *   工作区/03-临时      上面都没有时，退到用户看得见的地方
+ *   ~/.mxy/tmp         再退到自己家目录（会试着建）
+ *   当前目录           最后的兜底
+ *
+ * 返回的字符串要 free。
+ */
+char *temp_file_path(const char *workspace, const char *name) {
+    char dir[2048];
+    const char *env;
+
+    /* 1. 环境变量指定的临时目录 */
+    env = getenv("TMPDIR");
+    if (可写目录(env)) goto 选好了;
+
+    /* 2. Termux 的 $PREFIX/tmp */
+    env = getenv("PREFIX");
+    if (env && *env) {
+        snprintf(dir, sizeof(dir), "%s/tmp", env);
+        if (可写目录(dir)) return path_join(dir, name);
+    }
+
+    /* 3. 传统 /tmp */
+    if (可写目录("/tmp")) return path_join("/tmp", name);
+
+    /* 4. 工作区的 03-临时（显式传进来才试） */
+    if (workspace && *workspace) {
+        snprintf(dir, sizeof(dir), "%s/03-临时", workspace);
+        if (!可写目录(dir)) mkdir_p(dir);
+        if (可写目录(dir)) return path_join(dir, name);
+    }
+
+    /* 5. 自己家目录下 */
+    env = getenv("HOME");
+    if (env && *env) {
+        snprintf(dir, sizeof(dir), "%s/.mxy/tmp", env);
+        if (!可写目录(dir)) mkdir_p(dir);
+        if (可写目录(dir)) return path_join(dir, name);
+    }
+
+    /* 6. 当前目录 */
+    return str_dup(name ? name : ".mxy_tmp");
+
+选好了:
+    return path_join(env, name);
+}
+
+int list_dir(const char *path, char ***out, int *count) {
+    *out = NULL;
+    *count = 0;
+    DIR *d = opendir(path);
+    if (!d) return -1;
+
+    char **list = NULL;
+    int n = 0, cap = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+        if (n >= cap) {
+            cap = cap ? cap * 2 : 16;
+            char **p = realloc(list, sizeof(char *) * (size_t)cap);
+            if (!p) break;
+            list = p;
+        }
+        list[n++] = str_dup(e->d_name);
+    }
+    closedir(d);
+    *out = list;
+    *count = n;
+    return 0;
+}
+
+void free_list(char **list, int count) {
+    if (!list) return;
+    for (int i = 0; i < count; i++) free(list[i]);
+    free(list);
+}
+
+/* ============================================================
+ * 时间
+ * ============================================================ */
+
+void time_now_str(char *buf, size_t size) {
+    time_t t = time(NULL);
+    struct tm tm;
+    localtime_r(&t, &tm);
+    strftime(buf, size, "%Y-%m-%d %H:%M:%S", &tm);
+}
+
+void time_now_compact(char *buf, size_t size) {
+    time_t t = time(NULL);
+    struct tm tm;
+    localtime_r(&t, &tm);
+    strftime(buf, size, "%Y%m%d-%H%M%S", &tm);
+}
+
+double time_now_epoch(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_REALTIME, &now) != 0) return (double)time(NULL);
+    return (double)now.tv_sec + (double)now.tv_nsec / 1000000000.0;
+}
+
+/* ============================================================
+ * 显示宽度
+ * ============================================================ */
+
+int utf8_char_len(unsigned char c) {
+    if (c < 0x80) return 1;
+    if ((c & 0xE0) == 0xC0) return 2;
+    if ((c & 0xF0) == 0xE0) return 3;
+    if ((c & 0xF8) == 0xF0) return 4;
+    return 1;
+}
+
+/*
+ * 看一个字符实际占几个字节：首字节说 3 字节，但后面必须跟着
+ * 2 个续字节（10xxxxxx）。数据坏了或者字符串在半截结束，就只吃 1 字节，
+ * 免得把后面的内容读越界。
+ */
+int utf8_next(const unsigned char *p) {
+    if (!p || !*p) return 1;
+    int n = utf8_char_len(*p);
+    if (n <= 1) return 1;
+    for (int i = 1; i < n; i++) {
+        if (p[i] == '\0') return 1;
+        if ((p[i] & 0xC0) != 0x80) return 1;
+    }
+    return n;
+}
+
+/*
+ * 一个字符占几列：
+ *   ASCII 1 列，中文/全角 2 列，组合符 0 列。
+ * 这里用简化规则：UTF-8 多字节字符按 2 列算。
+ * 对中日韩够用，对 emoji 会偏保守，但界面不会错位。
+ */
+size_t utf8_safe_len(const char *s, size_t max_bytes) {
+    if (!s) return 0;
+    size_t n = strlen(s);
+    if (n <= max_bytes) return n;
+    /* 往回退，直到不是续字节（10xxxxxx） */
+    size_t k = max_bytes;
+    while (k > 0 && ((unsigned char)s[k] & 0xC0) == 0x80) k--;
+    return k;
+}
+
+int display_width(const char *s) {
+    int w = 0;
+    if (!s) return 0;
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        int n = utf8_char_len(*p);
+        if (n == 1) {
+            w += 1;
+        } else if (n == 2) {
+            /* 拉丁扩展、希腊、西里尔等：一般 1 列 */
+            w += 1;
+        } else {
+            /*
+             * 制表符/框线（U+2500–U+257F）和方块元素（U+2580–U+259F）
+             * 在终端里占 1 列。按 2 列算会把整行框线算宽，导致右端被截掉。
+             */
+            unsigned cp = 0;
+            if (n == 3) cp = ((unsigned)p[0] & 0x0F) << 12 | ((unsigned)p[1] & 0x3F) << 6 | (p[2] & 0x3F);
+            else if (n == 4) cp = ((unsigned)p[0] & 0x07) << 18 | ((unsigned)p[1] & 0x3F) << 12 | ((unsigned)p[2] & 0x3F) << 6 | (p[3] & 0x3F);
+            if ((cp >= 0x2500 && cp <= 0x25FF)) w += 1;
+            else w += 2;   /* 中日韩、emoji 按 2 列 */
+        }
+        p += n;
+    }
+    return w;
+}
+
+/* ============================================================
+ * 日志
+ * ============================================================ */
+
+void log_debug(const char *fmt, ...) {
+    const char *on = getenv("MXY_DEBUG");
+    if (!on || strcmp(on, "1") != 0) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fputc('\n', stderr);
+}
+
+/* 把非法 UTF-8 字节换成 ?。合法的字符原样保留。 */
+char *utf8_清洗(const char *in) {
+    if (!in) return NULL;
+    size_t len = strlen(in);
+    char *out = malloc(len + 1);
+    if (!out) return NULL;
+
+    const unsigned char *p = (const unsigned char *)in;
+    for (size_t i = 0; i < len; ) {
+        unsigned char lead = p[i];
+        int n = utf8_next(p + i);
+        /* 排除过长编码、代理码点以及 U+10FFFF 以上的码点。 */
+        if (n > 1 && (lead < 0xC2 || lead > 0xF4 ||
+                      (lead == 0xE0 && p[i + 1] < 0xA0) ||
+                      (lead == 0xED && p[i + 1] >= 0xA0) ||
+                      (lead == 0xF0 && p[i + 1] < 0x90) ||
+                      (lead == 0xF4 && p[i + 1] >= 0x90))) n = 1;
+        if (n == 1) out[i] = lead < 0x80 ? (char)lead : '?';
+        else memcpy(out + i, p + i, (size_t)n);
+        i += (size_t)n;
+    }
+    out[len] = '\0';
+    return out;
+}
