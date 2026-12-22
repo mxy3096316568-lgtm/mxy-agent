@@ -510,6 +510,7 @@ if [ -f "$PKG_DIR/pkg/seed.tar.gz" ]; then
         # 权限：脚本必须可执行
         find "$WORKSPACE/自动化" -type f \( -name '*.sh' -o -name '*.py' \) -exec chmod 0700 {} + 2>/dev/null
         find "$WORKSPACE/123云盘" -type f \( -name '*.sh' -o -name '*.py' \) -exec chmod 0700 {} + 2>/dev/null
+        find "$WORKSPACE/阿里云OSS" -type f \( -name '*.sh' -o -name '*.py' \) -exec chmod 0700 {} + 2>/dev/null
         ok "已铺入 $_seeded 个新文件，更新 $_baked 个（旧版留 .bak，配置不覆盖）"
     else
         warn "seed 解包失败，跳过"

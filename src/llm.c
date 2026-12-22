@@ -305,6 +305,7 @@ static const char *可读别名(const char *local) {
         {"自动化",     "automation"},
         {"上下文管理", "context"},
         {"查天气",     "weather"},
+        {"看图",       "view_image"},
         {NULL, NULL}
     };
     for (int i = 0; 表[i].local; i++)
@@ -640,7 +641,11 @@ static int 解析整批(LLMResult *r, const ToolNames *names) {
     qsort(r->calls, (size_t)r->call_count, sizeof(*r->calls), 比较调用序号);
     for (int i = 0; i < r->call_count; i++) {
         ToolCall *t = &r->calls[i];
-        if (t->index != i || !t->id || !*t->id || !t->name || !*t->name || !t->arguments.data) return 0;
+        /* 8.4.49：网关过滤掉部分调用后序号可能断口（如只剩 index=1）。
+           比较调用序号已排好序，只要 id 不重复就按出现顺序重编成 0..n-1。
+           之前硬要求 t->index == i，碰上断口就整批判失败报「工具调用批次不完整」。 */
+        t->index = i;
+        if (!t->id || !*t->id || !t->name || !*t->name || !t->arguments.data) return 0;
         for (int j = 0; j < i; j++) if (!strcmp(t->id, r->calls[j].id)) return 0;
         t->args = cJSON_ParseWithOpts(t->arguments.data, NULL, 1);
         if (!cJSON_IsObject(t->args)) return 0;

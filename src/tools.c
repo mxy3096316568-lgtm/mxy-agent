@@ -1502,6 +1502,23 @@ static char *工具_自动化(const Config *cfg, cJSON *args, void *ctx) {
 static char *工具_取工具(const Config *cfg, cJSON *args, void *ctx);
 static char *工具_调用工具(const Config *cfg, cJSON *args, void *ctx);
 
+/* 看图：把工作区里的图片附到下一条请求里（调 session_attach_image，走待发图片）。 */
+static char *工具_看图(const Config *cfg, cJSON *args, void *ctx) {
+    Session *s = ctx;
+    if (!s || s->cfg != cfg) return str_dup("缺少工具审批上下文，已跳过");
+    char err[512] = {0};
+    char *path = safe_path(cfg, arg_str(args, "path", ""), err, sizeof(err));
+    if (!path) return str_dup(err);
+    if (session_attach_image(s, path, err, sizeof(err)) != 0) {
+        char buf[600];
+        snprintf(buf, sizeof(buf), "看图失败：%s", err[0] ? err : "未知原因");
+        free(path);
+        return str_dup(buf);
+    }
+    free(path);
+    return str_dup("图片已附加，下一条消息会带上原图（可直接描述你看到的内容）");
+}
+
 /* ============================================================
  * 工具表
  * ============================================================ */
@@ -1575,6 +1592,10 @@ const Tool g_tools[] = {
     {"上下文管理", "上下文压缩与找回。action：status 看用量和已压缩区间 / compress 把老对话压成摘要（keep_recent 保留最近几轮）/ decompress 恢复某区间原文（id）/ search 在压缩记录和落盘文件里搜关键词（keyword）。",
      "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"status\",\"compress\",\"decompress\",\"search\"]},\"keep_recent\":{\"type\":\"integer\"},\"id\":{\"type\":\"integer\"},\"keyword\":{\"type\":\"string\"},\"强调\":{\"type\":\"string\"}},\"required\":[\"action\"]}",
      0, 工具_占位},
+
+    {"看图", "看工作区里的一张图片（png/jpg/gif/webp）。图会作为图片附在工具结果后面发给模型，看懂后再回答。分析截图、Godot 渲染图、界面截图时用。",
+     "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}",
+     0, 工具_看图},
 };
 
 const int g_tool_count = (int)(sizeof(g_tools) / sizeof(g_tools[0]));

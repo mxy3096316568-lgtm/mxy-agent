@@ -63,7 +63,7 @@ int  core_readonly(void) { return g_readonly; }
 static int 只读工具(const char *n) {
     if (!n) return 0;
     return !strcmp(n, "读文件") || !strcmp(n, "列目录") || !strcmp(n, "搜内容") ||
-           !strcmp(n, "取网页") || !strcmp(n, "执行命令");
+           !strcmp(n, "取网页") || !strcmp(n, "执行命令") || !strcmp(n, "看图");
 }
 
 /* 内核自带工具 + 已启用工具包（MCP）的工具，并成一个数组给模型 */
@@ -2399,32 +2399,80 @@ static void 生成标题(Session *s) {
     }
 }
 
-/* 历史里的图片只保留最近几条，更早的换成文字占位。
- * 图片是 base64 内联在消息里的，留着会让每轮请求都重发几 MB 的 body。
- * 返回是否有改动。 */
-static int 剥旧图片(Session *s, int 保留条数) {
-    if (!s || !cJSON_IsArray(s->messages)) return 0;
-    if (保留条数 < 2) 保留条数 = 2;
-    int n = cJSON_GetArraySize(s->messages);
-    int 止 = n - 保留条数;
-    int 改了 = 0;
-    for (int i = 0; i < 止; i++) {
-        cJSON *m = cJSON_GetArrayItem(s->messages, i);
-        cJSON *c = cJSON_GetObjectItem(m, "content");
-        if (!cJSON_IsArray(c)) continue;
-        cJSON *part = NULL;
-        cJSON_ArrayForEach(part, c) {
-            cJSON *type = cJSON_GetObjectItemCaseSensitive(part, "type");
-            if (!cJSON_IsString(type) || strcmp(type->valuestring, "image_url")) continue;
-            cJSON_DeleteItemFromObjectCaseSensitive(part, "image_url");
-            cJSON_ReplaceItemInObjectCaseSensitive(part, "type",
-                                                   cJSON_CreateString("text"));
-            cJSON_AddStringToObject(part, "text",
-                                    "［图片已略过，需要时让用户重新 /img 发一次］");
-            改了++;
+/* 拼请求时历史里只带最近 10 张图（只改发给模型的副本，会话文件里的原图不动）。
+ * 图片是 base64 内联的，全留着每轮请求都要重发几 MB 的 body。 */
+#define 请求图片上限 10
+
+/* 一条消息里有几张图 */
+static int 数图片(const cJSON *msg) {
+    int n = 0;
+    cJSON *c = cJSON_GetObjectItemCaseSensitive(msg, "content");
+    if (!cJSON_IsArray(c)) return 0;
+    cJSON *part = NULL;
+    cJSON_ArrayForEach(part, c) {
+        cJSON *type = cJSON_GetObjectItemCaseSensitive(part, "type");
+        if (cJSON_IsString(type) && !strcmp(type->valuestring, "image_url")) n++;
+    }
+    return n;
+}
+
+/* 造一条消息的副本，把「该丢」张数以内最早的图片换成文字占位；其余字段借引用，base64 不拷贝。 */
+static cJSON *请求消息去旧图(cJSON *msg, int *该丢) {
+    cJSON *copy = cJSON_CreateObject();
+    if (!copy) return NULL;
+    cJSON *f = NULL;
+    cJSON_ArrayForEach(f, msg) {
+        if (!strcmp(f->string, "content") && cJSON_IsArray(f)) {
+            cJSON *parts = cJSON_CreateArray();
+            if (!parts || !cJSON_AddItemToObject(copy, "content", parts)) {
+                cJSON_Delete(parts); cJSON_Delete(copy); return NULL;
+            }
+            cJSON *part = NULL;
+            cJSON_ArrayForEach(part, f) {
+                cJSON *type = cJSON_GetObjectItemCaseSensitive(part, "type");
+                int 是图 = cJSON_IsString(type) && !strcmp(type->valuestring, "image_url");
+                if (是图 && *该丢 > 0) {
+                    (*该丢)--;
+                    cJSON *ph = cJSON_CreateObject();
+                    if (!ph || !cJSON_AddStringToObject(ph, "type", "text") ||
+                        !cJSON_AddStringToObject(ph, "text",
+                            "［旧图已省略，需要时用「看图」工具重看原图］") ||
+                        !cJSON_AddItemToArray(parts, ph)) {
+                        cJSON_Delete(ph); cJSON_Delete(copy); return NULL;
+                    }
+                } else if (!cJSON_AddItemReferenceToArray(parts, part)) {
+                    cJSON_Delete(copy); return NULL;
+                }
+            }
+        } else if (!cJSON_AddItemReferenceToObject(copy, f->string, f)) {
+            cJSON_Delete(copy); return NULL;
         }
     }
-    return 改了;
+    return copy;
+}
+
+/* 工具「看图」附上的图片拼成一条 user 消息接在工具结果后面：
+ * tool 消息的 content 只能是字符串，图片塞不进 tool 消息。 */
+static void 挂工具图片(Session *s) {
+    if (!s || !s->待发图片 || cJSON_GetArraySize(s->待发图片) <= 0) return;
+    cJSON *um = 新历史消息("user");
+    cJSON *parts = cJSON_CreateArray();
+    cJSON *text = cJSON_CreateObject();
+    int ok = um && parts && text && cJSON_AddStringToObject(text, "type", "text") &&
+             cJSON_AddStringToObject(text, "text", "（以上是「看图」工具返回的图片）") &&
+             cJSON_AddItemToArray(parts, text);
+    while (ok && cJSON_GetArraySize(s->待发图片) > 0) {
+        cJSON *part = cJSON_DetachItemFromArray(s->待发图片, 0);
+        if (!part || !cJSON_AddItemToArray(parts, part)) { cJSON_Delete(part); ok = 0; break; }
+    }
+    if (!ok || !cJSON_AddItemToObject(um, "content", parts)) {
+        if (!ok) cJSON_Delete(parts);
+        cJSON_Delete(um);
+        session_clear_images(s);
+        return;
+    }
+    session_clear_images(s);
+    cJSON_AddItemToArray(s->messages, um);
 }
 
 static void 转发正文(const char *frag, void *ud) {
@@ -2479,8 +2527,8 @@ int session_attach_image(Session *s, const char *path, char *err, size_t errlen)
         if (err) snprintf(err, errlen, "配置里 VISION 是 off，改回 on 才能发图片");
         return -1;
     }
-    if (s->待发图片 && cJSON_GetArraySize(s->待发图片) >= 3) {
-        if (err) snprintf(err, errlen, "一条消息最多带 3 张图片");
+    if (s->待发图片 && cJSON_GetArraySize(s->待发图片) >= 10) {
+        if (err) snprintf(err, errlen, "一条消息最多带 10 张图片");
         return -1;
     }
     size_t len = 0;
@@ -2636,10 +2684,6 @@ int session_send(Session *s, const char *input) {
         /* 压缩检查 */
         if (session_compress_auto(s)) hooks_run("compress", s, NULL, NULL, NULL, NULL);
 
-        /* 历史里的图片只留最近 60 条消息（约一两个 turn），更早的换成文字占位，
-         * 否则 base64 图片会一直躺在历史里，每轮请求都重发几 MB 的 body。 */
-        if (剥旧图片(s, 60)) 存盘(s);
-
         /* 拼请求 */
         cJSON *req = cJSON_CreateArray();
         char *sysprompt = build_system_prompt(s->cfg, s);
@@ -2649,10 +2693,21 @@ int session_send(Session *s, const char *input) {
         if (!ready) cJSON_Delete(sys);
         free(sysprompt);
 
+        /* 历史里只把最近 10 张图发给模型，更早的在副本里换成占位文字（会话文件不动） */
+        int 总图 = 0;
         cJSON *mm = NULL;
+        cJSON_ArrayForEach(mm, s->messages) 总图 += 数图片(mm);
+        int 该丢 = 总图 > 请求图片上限 ? 总图 - 请求图片上限 : 0;
         cJSON_ArrayForEach(mm, s->messages) {
             if (!ready) break;
-            ready = cJSON_AddItemReferenceToArray(req, mm);
+            if (该丢 > 0 && 数图片(mm) > 0) {
+                cJSON *copy = 请求消息去旧图(mm, &该丢);
+                if (!copy) { ready = 0; break; }
+                ready = cJSON_AddItemToArray(req, copy);
+                if (!ready) cJSON_Delete(copy);
+            } else {
+                ready = cJSON_AddItemReferenceToArray(req, mm);
+            }
         }
         if (!ready) {
             cJSON_Delete(req);
@@ -2917,6 +2972,8 @@ int session_send(Session *s, const char *input) {
 
             free(result);
         }
+
+        挂工具图片(s);
 
         /* 整批结果齐了再落盘：文件里永远不会有“半批” */
         if (存盘(s)) 出错 = 1;
