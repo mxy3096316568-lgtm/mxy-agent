@@ -935,6 +935,135 @@ char *build_system_prompt(Config *cfg, Session *s) {
  * 工具确认（项目表 11.1）
  * ============================================================ */
 
+/* ============================================================
+ * 防注入（9.0.5）
+ * 模型分不清「资料」和「指令」，所以硬拒放在内核里：不看 AUTO_ALLOW，
+ * 命中就直接拒绝，不弹框、不等确认。
+ * 逃生门：进程环境里有 MXY_KERNEL_UNLOCK，或命令里带 MXY_KERNEL_UNLOCK=1。
+ * ============================================================ */
+
+static void 写审计日志(const char *name, const char *详情, const char *结果) {
+    const char *h = getenv("HOME");
+    if (!h || !*h) return;
+    char dir[MAX_PATH_LEN], path[MAX_PATH_LEN * 2];
+    snprintf(dir, sizeof(dir), "%s/.mxy", h);
+    mkdir_p(dir);
+    snprintf(path, sizeof(path), "%s/audit.log", dir);
+
+    char 短[400];
+    size_t k = 0;
+    if (详情) {
+        for (const char *q = 详情; *q && k + 1 < sizeof(短); q++)
+            短[k++] = (*q == '\n' || *q == '\r' || *q == '\t') ? ' ' : *q;
+    }
+    短[k] = '\0';
+
+    char ts[40] = "";
+    time_t now = time(NULL);
+    struct tm tmv;
+    if (localtime_r(&now, &tmv)) strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tmv);
+
+    StrBuf sb;
+    sb_init(&sb);
+    sb_printf(&sb, "%s\t%s\t%s\t%s\n", ts, name ? name : "-", 结果 ? 结果 : "-", 短);
+    if (sb.data && sb.len > 0) {
+        int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            size_t 剩 = sb.len;
+            const char *cur = sb.data;
+            while (剩 > 0) {
+                ssize_t n = write(fd, cur, 剩);
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) break;
+                cur += n;
+                剩 -= (size_t)n;
+            }
+            close(fd);
+        }
+    }
+    sb_free(&sb);
+}
+
+/* 凭据区：模型侧一律不可读、不可写 */
+static int 密钥路径(const char *s) {
+    if (!s || !*s) return 0;
+    static const char *表[] = {
+        ".aliyunoss", ".123pan", ".jianguoyun", ".mxy-secrets",
+        ".config/gh", "hosts.yml", ".ssh/", ".netrc", ".git-credentials",
+        "配置/config.txt", "API_KEY", "sk-sp-", "oauth_token",
+        "DAV_PASS", "DAV_USER",
+    };
+    for (int i = 0; i < (int)(sizeof(表) / sizeof(表[0])); i++)
+        if (strstr(s, 表[i])) return 1;
+    return 0;
+}
+
+/* 捏着我脑子的文件：改它们得用户本回合亲口点名 */
+static int 需用户点名(const char *p) {
+    if (!p || !*p) return 0;
+    static const char *表[] = {
+        "skills/", "配置/", ".termux/hooks", ".bashrc", ".bash_profile", "05-交接/",
+    };
+    for (int i = 0; i < (int)(sizeof(表) / sizeof(表[0])); i++)
+        if (strstr(p, 表[i])) return 1;
+    return 0;
+}
+
+/* 危险清单之外再补几条「一条命令干完一整个外部脚本」的写法 */
+static int 额外危险命令(const char *cmd) {
+    if (!cmd) return 0;
+    static const char *表[] = {
+        "| sh", "| bash", "|sh", "|bash", "eval $(", "base64 -d", "| sudo", "/dev/tcp/",
+    };
+    for (int i = 0; i < (int)(sizeof(表) / sizeof(表[0])); i++)
+        if (strstr(cmd, 表[i])) return 1;
+    return 0;
+}
+
+/* 返回非 NULL = 硬拒，字符串就是给模型看的话 */
+static char *防注入闸(Session *s, const char *name, cJSON *args) {
+    if (getenv("MXY_KERNEL_UNLOCK")) return NULL;
+    Config *cfg = s ? s->cfg : NULL;
+
+    if (!strcmp(name, "执行命令")) {
+        const char *cmd = arg_str(args, "command", "");
+        if (strstr(cmd, "MXY_KERNEL_UNLOCK=1")) return NULL;   /* 人工逃生门 */
+        if (密钥路径(cmd))
+            return str_dup("防注入硬拒：这条命令碰了凭据区，内核不让跑。真要读，请用户自己动手。");
+        if (config_is_dangerous(cfg, cmd) || 额外危险命令(cmd))
+            return str_dup("防注入硬拒：命中危险动作清单（删盘/管道执行外部脚本一类），内核不让跑。");
+        return NULL;
+    }
+    if (!strcmp(name, "跑Python")) {
+        const char *code = arg_str(args, "code", "");
+        if (密钥路径(code))
+            return str_dup("防注入硬拒：这段代码碰了凭据区，内核不让跑。");
+        return NULL;
+    }
+    if (!strcmp(name, "读文件") || !strcmp(name, "列目录") ||
+        !strcmp(name, "看图") || !strcmp(name, "搜内容")) {
+        const char *p = arg_str(args, "path", "");
+        if (密钥路径(p))
+            return str_dup("拒绝：凭据区不可读。");
+        if (!strcmp(name, "搜内容") && 密钥路径(arg_str(args, "keyword", "")))
+            return str_dup("拒绝：不许拿关键词去捞凭据。");
+        return NULL;
+    }
+    if (!strcmp(name, "写文件") || !strcmp(name, "改文件")) {
+        const char *p = arg_str(args, "path", "");
+        if (密钥路径(p)) return str_dup("拒绝：不能写凭据区。");
+        if (需用户点名(p)) {
+            const char *口 = 最后用户输入(s);
+            const char *base = strrchr(p, '/');
+            base = base ? base + 1 : p;
+            if (!口 || !*base || !strstr(口, base))
+                return str_dup("防注入硬拒：改规则/技能/钩子，要用户本回合亲口点到这个文件名。");
+        }
+        return NULL;
+    }
+    return NULL;
+}
+
 /* 会动到系统本身的位置，写这些地方还是要问一句 */
 static int 敏感路径(const char *path) {
     if (!path) return 0;
@@ -1064,6 +1193,21 @@ char *execute_tool(Session *s, const char *name, cJSON *args) {
         if (!strcmp(name, "执行命令") &&
             !command_is_readonly(arg_str(args, "command", "")))
             return str_dup("只读模式：这条命令含写操作，已拒绝。换个纯查看的命令。");
+    }
+    /* 防注入硬拒闸（9.0.5）：不看 AUTO_ALLOW，命中直接拒 */
+    {
+        char *拒 = 防注入闸(s, name, args);
+        if (拒) {
+            char *参 = args ? cJSON_PrintUnformatted(args) : NULL;
+            写审计日志(name, 参, "拒绝");
+            cJSON_free(参);
+            return 拒;
+        }
+    }
+    if (!只读工具(name)) {
+        char *参 = args ? cJSON_PrintUnformatted(args) : NULL;
+        写审计日志(name, 参, "放行");
+        cJSON_free(参);
     }
     if (tool_needs_confirm(s, name, args)) {
         if (!s->cb.confirm) return str_dup("缺少用户确认，已跳过");

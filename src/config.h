@@ -73,6 +73,10 @@ typedef struct {
     /* 本轮生效的危险命令清单；NULL 使用内置清单。 */
     char **dangerous;
     int    dangerous_count;
+
+    /* 本轮生效的受信命令前缀清单（配置/受信命令.txt）。 */
+    char **trusted;
+    int    trusted_count;
 } Config;
 
 /* 初始化默认值 */
@@ -115,6 +119,9 @@ char *config_read_prompt(const Config *c);
 
 /* 危险命令判定。命令里包含任意一条就返回 1 */
 int config_is_dangerous(const Config *c, const char *command);
+
+/* 受信命令前缀判定：命令以清单里任一行开头就返回 1（第 3 层白名单） */
+int config_is_trusted(const Config *c, const char *command);
 
 /* 布尔值解析：on/true/1/开/yes → 1 */
 int config_parse_bool(const char *v, int def);

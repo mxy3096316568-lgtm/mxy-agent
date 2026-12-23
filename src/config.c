@@ -89,6 +89,8 @@ void config_init(Config *c) {
 
     c->dangerous = NULL;
     c->dangerous_count = 0;
+    c->trusted = NULL;
+    c->trusted_count = 0;
     c->config_path[0] = '\0';
 }
 
@@ -98,6 +100,12 @@ void config_free(Config *c) {
         free(c->dangerous);
         c->dangerous = NULL;
         c->dangerous_count = 0;
+    }
+    if (c->trusted) {
+        for (int i = 0; i < c->trusted_count; i++) free(c->trusted[i]);
+        free(c->trusted);
+        c->trusted = NULL;
+        c->trusted_count = 0;
     }
 }
 
@@ -335,6 +343,7 @@ static int read_config(Config *c) {
 }
 
 static int read_policy(Config *c, int require_file);
+static int read_trusted(Config *c, int require_file);
 
 static int load_snapshot(Config *c, const char *path, int reload, int keep_workspace) {
     Config next;
@@ -353,6 +362,7 @@ static int load_snapshot(Config *c, const char *path, int reload, int keep_works
     int changed = strcmp(c->workspace, next.workspace) != 0;
     if (changed && keep_workspace) return -2;
     if (read_policy(&next, !changed && c->dangerous != NULL)) return -1;
+    if (read_trusted(&next, !changed && c->trusted != NULL)) { config_free(&next); return -1; }
     config_free(c);
     *c = next;
     return reload ? changed : 0;
@@ -504,16 +514,62 @@ static int read_policy(Config *c, int require_file) {
     return 0;
 }
 
+/* 读 配置/受信命令.txt：一行一条前缀，不看文件内容只看开头（第 3 层白名单）。 */
+static int read_trusted(Config *c, int require_file) {
+    char path[MAX_PATH_LEN + sizeof("/配置/受信命令.txt")];
+    snprintf(path, sizeof(path), "%s/配置/受信命令.txt", c->workspace);
+    FILE *file = open_regular(path);
+    if (!file) return errno == ENOENT && !require_file ? 0 : -1;
+
+    int cap = 0;
+    char *line = NULL;
+    size_t size = 0;
+    ssize_t len;
+    while ((len = getline(&line, &size, file)) >= 0) {
+        if (memchr(line, '\0', (size_t)len)) break;
+        char *rule = str_trim_inplace(line);
+        if (!*rule || *rule == '#') continue;
+        if (c->trusted_count == cap) {
+            if (cap > INT_MAX / 2) break;
+            int next = cap ? cap * 2 : 16;
+            if ((size_t)next > (size_t)-1 / sizeof(*c->trusted)) break;
+            char **list = realloc(c->trusted, (size_t)next * sizeof(*list));
+            if (!list) break;
+            c->trusted = list;
+            cap = next;
+        }
+        char *copy = str_dup(rule);
+        if (!copy) break;
+        c->trusted[c->trusted_count++] = copy;
+    }
+    int complete = len < 0 && feof(file) && !ferror(file);
+    free(line);
+    if (fclose(file) || !complete || (require_file && !c->trusted_count)) return -1;
+    return 0;
+}
+
 int config_is_dangerous(const Config *c, const char *command) {
     if (!command) return 0;
+    /* 文件头写的是「不区分大小写」，以前用 strstr 其实区分 —— 改成 strcasestr */
     if (c->dangerous) {
         for (int i = 0; i < c->dangerous_count; i++) {
-            if (strstr(command, c->dangerous[i])) return 1;
+            if (strcasestr(command, c->dangerous[i])) return 1;
         }
     } else {
         for (int i = 0; i < DANGER_FALLBACK_COUNT; i++) {
-            if (strstr(command, 兜底危险命令[i])) return 1;
+            if (strcasestr(command, 兜底危险命令[i])) return 1;
         }
+    }
+    return 0;
+}
+
+int config_is_trusted(const Config *c, const char *command) {
+    if (!c || !command || !c->trusted) return 0;
+    const char *p = command;
+    while (*p == ' ' || *p == '\t') p++;
+    for (int i = 0; i < c->trusted_count; i++) {
+        size_t n = strlen(c->trusted[i]);
+        if (n && !strncmp(p, c->trusted[i], n)) return 1;
     }
     return 0;
 }
