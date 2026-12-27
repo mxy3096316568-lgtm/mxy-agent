@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* ============================================================
  * 估算
@@ -28,16 +29,34 @@ int compress_input_budget(const Config *cfg) {
     return available < INT_MAX ? (int)available : INT_MAX;
 }
 
+/* 9.0.11：估算分母自适应。中文实测 1.6~2 字/token，初值 3 只是起手价 */
+static double g_分母 = 3.0;
+
+void compress_calibrate(int est, int p_in) {
+    if (est <= 0 || p_in <= 0) return;
+    double 目标 = 3.0 * (double)est / (double)p_in;
+    if (目标 < 3.0) 目标 = 3.0;
+    if (目标 > 12.0) 目标 = 12.0;
+    g_分母 = g_分母 * 0.8 + 目标 * 0.2;
+}
+
+/** 按当前分母把字节数折算成 token（至少 1），清理收益和估算都走这里 */
+static int 估算字节(size_t 字节) {
+    double d = g_分母 > 0.5 ? g_分母 : 3.0;
+    int t = (int)((double)字节 / d);
+    return t > 0 ? t : 1;
+}
+
 static int 每条估算(cJSON *m) {
     int n = 0;
 
     cJSON *c = cJSON_GetObjectItem(m, "content");
-    if (cJSON_IsString(c) && c->valuestring) n += (int)strlen(c->valuestring) / 3;
+    if (cJSON_IsString(c) && c->valuestring) n += 估算字节(strlen(c->valuestring));
     else if (cJSON_IsArray(c)) {
         cJSON *seg = NULL;
         cJSON_ArrayForEach(seg, c) {
             cJSON *t = cJSON_GetObjectItem(seg, "text");
-            if (cJSON_IsString(t) && t->valuestring) n += (int)strlen(t->valuestring) / 3;
+            if (cJSON_IsString(t) && t->valuestring) n += 估算字节(strlen(t->valuestring));
             /* 图片是 base64 内联的，不数进去就低估几万 token，压缩永远不触发 */
             cJSON *typ = cJSON_GetObjectItem(seg, "type");
             if (cJSON_IsString(typ) && typ->valuestring && !strcmp(typ->valuestring, "image_url")) {
@@ -57,24 +76,26 @@ static int 每条估算(cJSON *m) {
             if (fn) {
                 cJSON *args = cJSON_GetObjectItem(fn, "arguments");
                 if (cJSON_IsString(args) && args->valuestring)
-                    n += (int)strlen(args->valuestring) / 3;
+                    n += 估算字节(strlen(args->valuestring));
             }
         }
     }
     return n > 0 ? n : 1;
 }
 
-int compress_estimate_tokens(cJSON *messages) {
+int compress_estimate_tokens(cJSON *messages, int from, const char *card) {
     if (!cJSON_IsArray(messages)) return 0;
+    int n = cJSON_GetArraySize(messages);
+    if (from < 0) from = 0;
+    if (from > n) from = n;
     int total = 0;
-    cJSON *m = NULL;
-    cJSON_ArrayForEach(m, messages) total += 每条估算(m);
+    /* 折过的老消息不会发出去，只发折卡；从 from 起才是真会进请求的 */
+    if (from > 0 && card && *card) total += 估算字节(strlen(card));
+    for (int i = from; i < n; i++) {
+        cJSON *m = cJSON_GetArrayItem(messages, i);
+        if (m) total += 每条估算(m);
+    }
     return total;
-}
-
-double compress_ratio_messages(cJSON *messages, int limit_tokens) {
-    if (limit_tokens <= 0) return 0.0;
-    return (double)compress_estimate_tokens(messages) / (double)limit_tokens;
 }
 
 /* ============================================================
@@ -85,6 +106,26 @@ static char *取内容(cJSON *m) {
     cJSON *c = cJSON_GetObjectItem(m, "content");
     if (cJSON_IsString(c)) return c->valuestring;
     return NULL;
+}
+
+/* 一条消息里所有 tool_calls 的工具名，装成字符串数组返回（调用方 cJSON_Delete）。
+ * 以前「遍历 tool_calls 取名字」这段在 compress.c/core.c/llm.c/ui.c 抄了 9 份。 */
+cJSON *tool_call_names(cJSON *m) {
+    if (!m) return NULL;
+    cJSON *tcs = cJSON_GetObjectItem(m, "tool_calls");
+    if (!cJSON_IsArray(tcs)) return NULL;
+    cJSON *out = cJSON_CreateArray();
+    if (!out) return NULL;
+    cJSON *tc = NULL;
+    cJSON_ArrayForEach(tc, tcs) {
+        cJSON *fn = cJSON_GetObjectItem(tc, "function");
+        cJSON *nm = fn ? cJSON_GetObjectItem(fn, "name") : NULL;
+        if (!cJSON_IsString(nm)) continue;
+        cJSON *s = cJSON_CreateString(nm->valuestring);
+        if (!s || !cJSON_AddItemToArray(out, s)) { if (s) cJSON_Delete(s); break; }
+    }
+    if (cJSON_GetArraySize(out) == 0) { cJSON_Delete(out); return NULL; }
+    return out;
 }
 
 static int 清理工具(cJSON *messages, int keep_tools, int max_chars, int 试算) {
@@ -163,7 +204,7 @@ static int 清理工具(cJSON *messages, int keep_tools, int max_chars, int 试�
         char *content = 取内容(m);
         if (!content) continue;
 
-        int 原来 = (int)strlen(content) / 3;
+        int 原来 = 估算字节(strlen(content));
 
         StrBuf sb;
         sb_init(&sb);
@@ -180,7 +221,7 @@ static int 清理工具(cJSON *messages, int keep_tools, int max_chars, int 试�
         }
 
         char *新 = sb_take(&sb);
-        int 现在 = (int)strlen(新) / 3;
+        int 现在 = 估算字节(strlen(新));
 
         if (试算) {
             省下 += 原来 - 现在;
@@ -372,15 +413,10 @@ char *compress_make_prompt(cJSON *to_archive, const char *existing_summary,
         free(c_alloc);
 
         /* 工具调用只记用了什么 */
-        cJSON *tcs = cJSON_GetObjectItem(m, "tool_calls");
-        if (cJSON_IsArray(tcs)) {
-            cJSON *tc = NULL;
-            cJSON_ArrayForEach(tc, tcs) {
-                cJSON *fn = cJSON_GetObjectItem(tc, "function");
-                cJSON *nm = fn ? cJSON_GetObjectItem(fn, "name") : NULL;
-                if (cJSON_IsString(nm)) sb_printf(&对话, "（调用了工具 %s）\n", nm->valuestring);
-            }
-        }
+        cJSON *名字 = tool_call_names(m);
+        for (int k = 0; 名字 && k < cJSON_GetArraySize(名字); k++)
+            sb_printf(&对话, "（调用了工具 %s）\n", cJSON_GetArrayItem(名字, k)->valuestring);
+        cJSON_Delete(名字);
         条++;
     }
 
@@ -436,4 +472,252 @@ int compress_add_marker(cJSON *keep, cJSON *archived, const char *summary,
     if (!ok) cJSON_Delete(msg);
     free(text);
     return ok;
+}
+
+/* ============================================================
+ * 游标式大折（9.0.11）
+ *
+ * 平时不动前缀（缓存照命中），只在判据触发那一刻把 [折到, cut)
+ * 整段折成文本追加到「折卡」，折到 = cut。
+ * 发请求时：折卡（role=user）+ messages[折到..末尾) 原样发。
+ * ============================================================ */
+
+/* 截到 n 字节，不切坏汉字。返回新分配 */
+static char *截字(const char *s, size_t n) {
+    if (!s) return str_dup("");
+    size_t len = strlen(s);
+    if (len <= n) return str_dup(s);
+    size_t cut = utf8_safe_len(s, n);
+    return str_dup_n(s, cut);
+}
+
+/* 换行压成空格：一条消息折成一行，折卡才短 */
+static char *压成行(const char *s) {
+    if (!s) return str_dup("");
+    StrBuf sb;
+    sb_init(&sb);
+    char 前 = 0;
+    for (const char *p = s; *p; p++) {
+        char ch = *p;
+        if (ch == '\n' || ch == '\r' || ch == '\t') {
+            if (前 != ' ' && sb.len) sb_append_char(&sb, ' ');
+            前 = ' ';
+            continue;
+        }
+        if (ch == ' ' && 前 == ' ') continue;
+        sb_append_char(&sb, ch);
+        前 = ch;
+    }
+    while (sb.len && sb.data[sb.len - 1] == ' ') sb.data[--sb.len] = '\0';
+    return sb.data ? sb_take(&sb) : str_dup("");
+}
+
+/* 按 tool_call_id 在 messages[0..upto) 里反查工具名（返回指针，不释放） */
+static const char *折找工具名(cJSON *messages, int upto, const char *id) {
+    if (!id || !*id) return NULL;
+    for (int i = 0; i < upto; i++) {
+        cJSON *m = cJSON_GetArrayItem(messages, i);
+        cJSON *tcs = m ? cJSON_GetObjectItem(m, "tool_calls") : NULL;
+        if (!cJSON_IsArray(tcs)) continue;
+        cJSON *tc = NULL;
+        cJSON_ArrayForEach(tc, tcs) {
+            cJSON *cid = cJSON_GetObjectItem(tc, "id");
+            if (!cJSON_IsString(cid) || strcmp(cid->valuestring, id)) continue;
+            cJSON *fn = cJSON_GetObjectItem(tc, "function");
+            cJSON *nm = fn ? cJSON_GetObjectItem(fn, "name") : NULL;
+            if (cJSON_IsString(nm)) return nm->valuestring;
+        }
+    }
+    return NULL;
+}
+
+/* 从文本里捞 "03-临时/工具原文/xxx.txt" 这个路径，写进 out */
+static int 折捞原文路径(const char *s, char *out, size_t n) {
+    if (!s) return 0;
+    const char *p = strstr(s, "03-临时/工具原文/");
+    if (!p) return 0;
+    size_t k = 0;
+    while (p[k] && k + 1 < n) {
+        unsigned char ch = (unsigned char)p[k];
+        /* 全角括号/逗号是 3 字节，按字节判断（以前写 '）' 这种宽字符字面量，
+         * 在 unsigned char 上比不出来，clang 直接报 character too large） */
+        int 全角 = ch == 0xEF && (unsigned char)p[k + 1] == 0xBC &&
+                   ((unsigned char)p[k + 2] == 0x89 || (unsigned char)p[k + 2] == 0x8C);
+        if (全角 || ch == ' ' || ch == '\n' || ch == '\r' || ch == '"' ||
+            ch == '\'' || ch == ']' || ch == ')' || ch == '>' || ch == '|')
+            break;
+        out[k] = p[k];
+        k++;
+    }
+    out[k] = '\0';
+    return k > 0;
+}
+
+/* 这条工具结果是不是「摊平看没意义、只留一行」的：长文本 / 已经落过盘的替身 */
+static int 折是长结果(const char *c) {
+    return c && strlen(c) > 400;
+}
+
+/* 折一条消息，追加一行到 sb */
+static void 折一条(StrBuf *sb, cJSON *messages, int i) {
+    cJSON *m = cJSON_GetArrayItem(messages, i);
+    if (!m) return;
+    cJSON *rr = cJSON_GetObjectItem(m, "role");
+    const char *role = cJSON_IsString(rr) ? rr->valuestring : "";
+    char *原 = message_text(m);
+    if (!原) 原 = str_dup("");
+
+    if (!strcmp(role, "tool")) {
+        cJSON *idj = cJSON_GetObjectItem(m, "tool_call_id");
+        const char *id = cJSON_IsString(idj) ? idj->valuestring : NULL;
+        const char *tn = id ? 折找工具名(messages, i, id) : NULL;
+        char 路径[512] = {0};
+        if (折捞原文路径(原, 路径, sizeof(路径))) {
+            char *一行 = 压成行(原);
+            char *头 = 截字(一行, 60);
+            sb_printf(sb, "[m%d] [工具 %s] %s 〔原文已落盘 %s〕\n", i, tn ? tn : "?", 头, 路径);
+            free(头);
+            free(一行);
+        } else if (折是长结果(原)) {
+            char *一行 = 压成行(原);
+            char *头 = 截字(一行, 120);
+            sb_printf(sb, "[m%d] [工具 %s] %s（原 %zu 字）\n", i, tn ? tn : "?", 头, strlen(原));
+            free(头);
+            free(一行);
+        } else {
+            char *一行 = 压成行(原);
+            sb_printf(sb, "[m%d] [工具 %s] %s\n", i, tn ? tn : "?", 一行);
+            free(一行);
+        }
+    } else if (!strcmp(role, "user")) {
+        char *一行 = 压成行(原);
+        char *截 = 截字(一行, 1000);
+        sb_printf(sb, "[m%d] 用户：%s\n", i, 截);
+        free(截);
+        free(一行);
+    } else if (!strcmp(role, "assistant")) {
+        char *一行 = 压成行(原);
+        char *截 = 截字(一行, 2000);
+        StrBuf 调;
+        sb_init(&调);
+        cJSON *名字 = tool_call_names(m);
+        for (int k = 0; 名字 && k < cJSON_GetArraySize(名字); k++) {
+            if (调.len) sb_append(&调, "、");
+            sb_append(&调, cJSON_GetArrayItem(名字, k)->valuestring);
+        }
+        cJSON_Delete(名字);
+        if (调.len)
+            sb_printf(sb, "[m%d] 我说：%s〔调工具：%s〕\n", i, 截, 调.data);
+        else
+            sb_printf(sb, "[m%d] 我说：%s\n", i, 截);
+        sb_free(&调);
+        free(截);
+        free(一行);
+    } else {
+        char *一行 = 压成行(原);
+        char *截 = 截字(一行, 500);
+        sb_printf(sb, "[m%d] %s：%s\n", i, role[0] ? role : "?", 截);
+        free(截);
+        free(一行);
+    }
+    free(原);
+}
+
+/* 折卡太长就自我压：留头 + 尾，中间标一句
+ * 9.1.1：头从 200 字提到上限的 2/3 —— 头部是旧内容、每轮都一样，
+ * 留长一点，下一次折进来时前面这段还是原字节，前缀缓存少废一截。 */
+static void 压折卡(StrBuf *sb, size_t 上限) {
+    if (!sb || !sb->data || sb->len <= 上限) return;
+    size_t 头 = 上限 / 3 * 2;
+    if (头 < 400) 头 = 400;
+    size_t h = utf8_safe_len(sb->data, 头);
+    const char *标记 = "\n…（折卡太长，中间已压掉）…\n";
+    size_t 留尾 = 上限 > h + strlen(标记) + 64 ? 上限 - h - strlen(标记) : 64;
+    const char *尾 = sb->data + (sb->len > 留尾 ? sb->len - 留尾 : 0);
+    while (*尾 && ((unsigned char)*尾 & 0xC0) == 0x80) 尾++;
+
+    StrBuf out;
+    sb_init(&out);
+    sb_append_len(&out, sb->data, h);
+    sb_append(&out, 标记);
+    sb_append(&out, 尾);
+    sb_free(sb);
+    *sb = out;
+}
+
+/* 折前把会话 JSON 存一份 .bak-折（只存一次，有就不覆盖） */
+static void 折前备份(Session *s) {
+    if (!s || !s->sid[0] || strchr(s->sid, '/')) return;
+    char dir[MAX_PATH_LEN], path[MAX_PATH_LEN * 2 + 8], bak[MAX_PATH_LEN * 2 + 16];
+    config_session_dir(s->cfg, dir, sizeof(dir));
+    snprintf(path, sizeof(path), "%s/%s.json", dir, s->sid);
+    snprintf(bak, sizeof(bak), "%s.bak-折", path);
+    if (access(path, F_OK) != 0) return;
+    if (access(bak, F_OK) == 0) return;
+    char *q1 = sh_quote(path), *q2 = sh_quote(bak);
+    StrBuf cmd;
+    sb_init(&cmd);
+    sb_printf(&cmd, "cp -f %s %s 2>/dev/null", q1, q2);
+    if (cmd.data) system(cmd.data);
+    sb_free(&cmd);
+    free(q1);
+    free(q2);
+}
+
+int compress_fold_cursor(Session *s, int cut) {
+    if (!s || !s->messages) return 0;
+    int n = cJSON_GetArraySize(s->messages);
+    if (cut > n) cut = n;
+    if (cut <= s->折到 || cut <= 0) return 0;
+
+    折前备份(s);
+
+    StrBuf sb;
+    sb_init(&sb);
+    if (s->折卡 && *s->折卡) {
+        sb_append(&sb, s->折卡);
+        if (sb.len && sb.data[sb.len - 1] != '\n') sb_append_char(&sb, '\n');
+    } else {
+        sb_append(&sb, "（以下是较早对话的折叠记录，原文仍在会话文件里；要细节用 上下文管理 search/unfold）\n");
+    }
+    for (int i = s->折到; i < cut; i++) 折一条(&sb, s->messages, i);
+
+    size_t 上限 = s->cfg && s->cfg->card_max > 0 ? (size_t)s->cfg->card_max : 8000;
+    压折卡(&sb, 上限);
+
+    free(s->折卡);
+    s->折卡 = sb.data ? sb_take(&sb) : NULL;
+    if (!s->折卡) return 0;
+    s->折到 = cut;
+    return 1;
+}
+
+int compress_render_messages(Session *s, cJSON *req) {
+    if (!s || !req || !s->messages) return 0;
+    int n = cJSON_GetArraySize(s->messages);
+    int from = s->折到;
+    if (from < 0) from = 0;
+    if (from > n) from = n;
+
+    if (from > 0 && s->折卡 && *s->折卡) {
+        /* 9.1.1：标记行从卡片开头挪到结尾。
+         * 开头的「已折叠到第 N 条」每次都变，等于第一笔就把前缀缓存打断；
+         * 挪到末尾后，折卡前面那一大段旧内容字节不变，能继续命中。 */
+        StrBuf sb;
+        sb_init(&sb);
+        sb_append(&sb, s->折卡);
+        sb_append(&sb, "\n［前情摘要到此，已折叠到第 ");
+        sb_printf(&sb, "%d", from);
+        sb_append(&sb, " 条消息］\n");
+        cJSON *卡 = cJSON_CreateObject();
+        int ok = 卡 && cJSON_AddStringToObject(卡, "role", "user") &&
+                 cJSON_AddStringToObject(卡, "content", sb.data ? sb.data : "") &&
+                 cJSON_AddItemToArray(req, 卡);
+        sb_free(&sb);
+        if (!ok) { if (卡) cJSON_Delete(卡); return 0; }
+    }
+    for (int i = from; i < n; i++) {
+        if (!cJSON_AddItemReferenceToArray(req, cJSON_GetArrayItem(s->messages, i))) return 0;
+    }
+    return 1;
 }

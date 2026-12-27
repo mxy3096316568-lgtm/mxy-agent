@@ -18,11 +18,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <fcntl.h>
-#include <poll.h>
 #include <stdarg.h>
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
@@ -42,6 +38,9 @@ static int session_archive_with(Session *s, const char *强调, int keep);
 static int session_decompress(Session *s, int id, char *err, size_t errlen);
 static char *session_search_context(Session *s, const char *kw, int limit);
 static char *session_context_status(Session *s);
+static int 折叠全部图(cJSON *messages);
+static void 清空观测状态(void);
+static void 清落盘原文(const Config *cfg, const char *rel, int keep);
 
 static cJSON *新历史消息(const char *role) {
     cJSON *msg = cJSON_CreateObject();
@@ -116,6 +115,10 @@ Session *session_new(Config *cfg, SessionCallbacks cb) {
     s->已用轮数 = 0;
     s->上次归档消息数 = 0;
     s->上次清理消息数 = 0;
+    清空观测状态();
+    /* 原文件只增不减，开新会话时顺手清一遍（留最新的，别的会话可能还在引用） */
+    清落盘原文(cfg, "03-临时/工具原文", 300);
+    清落盘原文(cfg, "03-临时/回复原文", 300);
     s->上下文上限 = 预算tokens(cfg);
     s->上下文tokens = 0;
 
@@ -130,6 +133,7 @@ void session_free(Session *s) {
     if (!s) return;
     if (s->messages) cJSON_Delete(s->messages);
     if (s->待发图片) cJSON_Delete(s->待发图片);
+    free(s->折卡);
     free(s);
 }
 
@@ -144,7 +148,9 @@ int session_reset(Session *s) {
     }
     snprintf(next.title, sizeof(next.title), "（新会话）");
     snprintf(next.当前工程, sizeof(next.当前工程), "%s", s->当前工程);
+    清空观测状态();
     cJSON_Delete(s->messages);
+    free(s->折卡);
     *s = next;
     return 0;
 }
@@ -317,136 +323,111 @@ static void 写用量日志(const Session *s, const LLMResult *r) {
 }
 
 /* ============================================================
- * 本地代理自启（8.4.34）
+ * 压缩观测（方案第 0 步，纯记账，不改任何压缩行为）
  *
- * 典型场景：ENDPOINT 指向 127.0.0.1:8787 的压缩代理。
- * 代理是独立进程，Termux 重启/后台被清后就不在了；MXY 直接发请求
- * 只会得到 "Failed to connect"。这里在启动时先探一下端口，
- * 没在听就尝试拉起用户自己的启动脚本，再继续。
- *   ~/.mxy/proxy-start.sh（通用）
- *   ~/bili/启动.sh        （内置压缩代理）
- * 两者都不存在就什么也不做，不改变原来的直连行为。
- * ============================================================ */
-
-/* 从 ENDPOINT 里取本机 http 端口；不是本机地址返回 0。 */
-static int 本地端口号(const char *endpoint, int *port) {
-    if (!endpoint || !*endpoint) return 0;
-    const char *p = NULL;
-    if (!strncmp(endpoint, "http://127.0.0.1:", 17)) p = endpoint + 17;
-    else if (!strncmp(endpoint, "http://localhost:", 17)) p = endpoint + 17;
-    else return 0;
-    long v = strtol(p, NULL, 10);
-    if (v <= 0 || v > 65535) return 0;
-    *port = (int)v;
-    return 1;
-}
-
-/* 250ms 内能不能连上 127.0.0.1:port。1 = 在听，0 = 没在听。 */
-static int 端口在听(int port) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
-    struct sockaddr_in a;
-    memset(&a, 0, sizeof(a));
-    a.sin_family = AF_INET;
-    a.sin_port = htons((unsigned short)port);
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-
-    int fl = fcntl(fd, F_GETFL, 0);
-    if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-
-    int rc = connect(fd, (struct sockaddr *)&a, sizeof(a));
-    if (rc == 0) { close(fd); return 1; }
-    if (errno != EINPROGRESS) { close(fd); return 0; }
-
-    struct pollfd p = { fd, POLLOUT, 0 };
-    rc = poll(&p, 1, 250);
-    if (rc > 0) {
-        int e = 0;
-        socklen_t l = sizeof(e);
-        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &l) != 0) e = errno;
-        close(fd);
-        return e == 0;
-    }
-    close(fd);
-    return 0;
-}
-
-/* 同步跑一个脚本，最多等 timeout_ms；返回退出码，超时返回 -1。 */
-static int 跑启动脚本(const char *path, const char *log_path, int timeout_ms) {
-    int logfd = log_path && *log_path
-              ? open(log_path, O_WRONLY | O_CREAT | O_APPEND, 0600) : -1;
-    pid_t pid = fork();
-    if (pid < 0) { if (logfd >= 0) close(logfd); return -1; }
-    if (pid == 0) {
-        setsid();
-        setpgid(0, 0);
-        if (logfd >= 0) {
-            dup2(logfd, STDOUT_FILENO);
-            dup2(logfd, STDERR_FILENO);
-            if (logfd > STDERR_FILENO) close(logfd);
-        }
-        execl(path, path, (char *)NULL);
-        const char *sh = access("/system/bin/sh", X_OK) == 0 ? "/system/bin/sh" : "/bin/sh";
-        execl(sh, "sh", path, (char *)NULL);
-        _exit(127);
-    }
-    if (logfd >= 0) close(logfd);
-
-    double 起 = time_now_epoch();
-    int st = 0;
-    for (;;) {
-        pid_t r = waitpid(pid, &st, WNOHANG);
-        if (r == pid) return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
-        if (r < 0 && errno != EINTR) return -1;
-        if ((time_now_epoch() - 起) * 1000.0 >= (double)timeout_ms) {
-            kill(-pid, SIGKILL);
-            kill(pid, SIGKILL);
-            while (waitpid(pid, &st, 0) < 0 && errno == EINTR) { }
-            return -1;
-        }
-        usleep(50000);
-    }
-}
-
-/*
- * 启动前确保本机 ENDPOINT 端口有人在听。
- * 返回 1 = 可用/无需代理，0 = 代理没起来。
+ * 每次发请求前向 ~/.mxy/compress-obs.log 追加一行 JSON：
+ *   ts        时间
+ *   est       本地估算 token（compress_estimate_tokens）
+ *   msgs      历史消息条数
+ *   hash      前缀 hash（除最后一条用户消息外的全部消息，FNV-1a 64）
+ *   changed   前缀 hash 跟上一次比有没有变（1/0）
+ *   p_in / p_cached / p_miss   上一次请求实际报的 输入 / 命中 / 未命中
+ * 超过 10MB 滚动成 compress-obs.log.1。
  */
-int proxy_ensure_started(const Config *cfg) {
-    int port = 0;
-    if (!cfg || !本地端口号(cfg->endpoint, &port)) return 1;
-    if (端口在听(port) > 0) return 1;
+static unsigned long long g_obs_上次哈希 = 0;
+static int g_obs_上次输入 = 0;
+static int g_obs_上次缓存 = 0;
 
-    const char *home = getenv("HOME");
-    if (!home || !*home) return 0;
+/* 换会话时清掉上一段的观测量：不清的话新会话第一轮就拿老会话的 p_in
+ * 当成自己的输入量，一上来就以为已经 42K，直接触发折叠。 */
+static void 清空观测状态(void) {
+    g_obs_上次哈希 = 0;
+    g_obs_上次输入 = 0;
+    g_obs_上次缓存 = 0;
+}
 
-    char dir[MAX_PATH_LEN], log[MAX_PATH_LEN * 2];
-    snprintf(dir, sizeof(dir), "%s/.mxy", home);
-    mkdir_p(dir);
-    snprintf(log, sizeof(log), "%s/proxy-start.log", dir);
-
-    char a[MAX_PATH_LEN * 2], b[MAX_PATH_LEN * 2];
-    snprintf(a, sizeof(a), "%s/.mxy/proxy-start.sh", home);
-    snprintf(b, sizeof(b), "%s/bili/启动.sh", home);
-    const char *候选[2] = { a, b };
-
-    int 试过 = 0;
-    for (int i = 0; i < 2; i++) {
-        if (access(候选[i], R_OK) != 0) continue;   /* 不可执行也能用 sh 跑 */
-        试过 = 1;
-        fprintf(stderr, "本地代理未在听（127.0.0.1:%d），正在启动：%s\n", port, 候选[i]);
-        int rc = 跑启动脚本(候选[i], log, 30000);
-        if (端口在听(port) > 0) {
-            fprintf(stderr, "本地代理已启动。\n");
-            return 1;
+static unsigned long long 前缀哈希(cJSON *arr, int *消息数) {
+    unsigned long long h = 1469598103934665603ULL;
+    int 共 = arr ? cJSON_GetArraySize(arr) : 0;
+    if (消息数) *消息数 = 共;
+    for (int i = 0; i < 共; i++) {
+        if (i == 共 - 1) break;   /* 最后一条是本轮刚加的用户消息，不算前缀 */
+        cJSON *m = cJSON_GetArrayItem(arr, i);
+        char *js = cJSON_PrintUnformatted(m);
+        if (js) {
+            for (const unsigned char *q = (const unsigned char *)js; *q; q++) {
+                h ^= (unsigned long long)(*q);
+                h *= 1099511628211ULL;
+            }
+            cJSON_free(js);
         }
-        fprintf(stderr, "代理启动失败（退出码 %d），详见 %s\n", rc, log);
-        /* 一个脚本失败时再试下一个候选 */
+        h ^= 0xFFULL;
+        h *= 1099511628211ULL;
     }
-    if (!试过)
-        fprintf(stderr, "本地代理未在听（127.0.0.1:%d），也没找到 %s 或 %s。\n",
-                port, a, b);
-    return 0;
+    return h;
+}
+
+static void 写压缩观测(Session *s) {
+    if (!s) return;
+    const char *hm = getenv("HOME");
+    if (!hm || !*hm) return;
+
+    char dir[MAX_PATH_LEN], path[MAX_PATH_LEN * 2], old[MAX_PATH_LEN * 2 + 4];
+    snprintf(dir, sizeof(dir), "%s/.mxy", hm);
+    mkdir_p(dir);
+    snprintf(path, sizeof(path), "%s/compress-obs.log", dir);
+    snprintf(old, sizeof(old), "%s.1", path);
+
+    struct stat st;
+    if (stat(path, &st) == 0 && st.st_size >= 10 * 1024 * 1024) rename(path, old);
+
+    int 消息数 = 0;
+    unsigned long long 哈希 = 前缀哈希(s->messages, &消息数);
+    int 变了 = (g_obs_上次哈希 && g_obs_上次哈希 != 哈希) ? 1 : 0;
+    long long 估算 = compress_estimate_tokens(s->messages, s->折到, s->折卡);
+
+    cJSON *o = cJSON_CreateObject();
+    if (!o) return;
+    cJSON_AddNumberToObject(o, "ts", (double)time(NULL));
+    cJSON_AddNumberToObject(o, "est", (double)估算);
+    cJSON_AddNumberToObject(o, "msgs", 消息数);
+    char hb[32];
+    snprintf(hb, sizeof(hb), "%llu", 哈希);
+    cJSON_AddStringToObject(o, "hash", hb);
+    cJSON_AddNumberToObject(o, "changed", 变了);
+    cJSON_AddNumberToObject(o, "p_in", g_obs_上次输入);
+    cJSON_AddNumberToObject(o, "p_cached", g_obs_上次缓存);
+    cJSON_AddNumberToObject(o, "p_miss", g_obs_上次输入 - g_obs_上次缓存);
+    cJSON_AddNumberToObject(o, "fold", s->折到 > 0 ? 1 : 0);
+    cJSON_AddNumberToObject(o, "fold_to", s->折到);
+    cJSON_AddNumberToObject(o, "card_len", s->折卡 ? (double)strlen(s->折卡) : 0.0);
+
+    char *js = cJSON_PrintUnformatted(o);
+    if (js) {
+        StrBuf line;
+        sb_init(&line);
+        sb_append(&line, js);
+        sb_append_char(&line, '\n');
+        if (line.data) {
+            int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+            if (fd >= 0) {
+                size_t left = line.len;
+                const char *q = line.data;
+                while (left > 0) {
+                    ssize_t n = write(fd, q, left);
+                    if (n < 0 && errno == EINTR) continue;
+                    if (n <= 0) break;
+                    q += n;
+                    left -= (size_t)n;
+                }
+                close(fd);
+            }
+        }
+        sb_free(&line);
+        cJSON_free(js);
+    }
+    cJSON_Delete(o);
+    g_obs_上次哈希 = 哈希;
 }
 
 /* 写 ~/.mxy/state：外部脚本据此判断忙闲，别撞车 */
@@ -799,7 +780,7 @@ static int 是内容审核错(const char *err) {
 static int save_messages(Session *s, cJSON *messages) {
     int changed = 0;
     int rc = memory_save_version(s->cfg, s->sid, messages, s->title, &s->文件版本, &changed,
-                                 &s->文件内容哈希);
+                                 &s->文件内容哈希, s->折到, s->折卡, s->折后输入);
 
     /*
      * 不做自动备份（用户自己整包备份工作区）。
@@ -839,11 +820,18 @@ int session_load(Session *s, const char *sid) {
     snprintf(next.title, sizeof(next.title), "%s", title ? title : "（无标题）");
     snprintf(next.sid, sizeof(next.sid), "%s", sid);
     snprintf(next.当前工程, sizeof(next.当前工程), "%s", s->当前工程);
+    cJSON *fz = cJSON_GetObjectItemCaseSensitive(root, "折到");
+    if (cJSON_IsNumber(fz)) next.折到 = fz->valueint;
+    const char *fk = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "折卡"));
+    if (fk && *fk) next.折卡 = str_dup(fk);
+    cJSON *fg = cJSON_GetObjectItemCaseSensitive(root, "折后输入");
+    if (cJSON_IsNumber(fg)) next.折后输入 = fg->valueint;
     cJSON_Delete(root);
     next.标题已生成 = 1;
     int ok;
     int repaired = 修历史检查(&next, &ok);
-    if (!ok || (repaired && session_save(&next) != 0)) {
+    int 折了图 = ok ? 折叠全部图(next.messages) : 0;
+    if (!ok || ((repaired || 折了图) && session_save(&next) != 0)) {
         cJSON_Delete(next.messages);
         return -1;
     }
@@ -852,7 +840,9 @@ int session_load(Session *s, const char *sid) {
         if (!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(m, "role")), "user")) next.已用轮数++;
     }
     next.交接已注入 = cJSON_GetArraySize(next.messages) != 0;
+    清空观测状态();
     cJSON_Delete(s->messages);
+    free(s->折卡);
     *s = next;
     if (repaired && s->cb.on_text)
         s->cb.on_text("系统", "已修复历史里未完成的工具调用（补了占位结果）", s->cb.ud);
@@ -1161,9 +1151,14 @@ const char *tool_confirm_kind(Session *s, const char *name, cJSON *args) {
  * 执行工具
  * ============================================================ */
 
-static char *截断输出(Config *cfg, char *s) {
+/* 「读文件」这一种的输出上限：落盘和截断都用它，别两处各写一个数 */
+#define 读文件输出上限 30000
+
+static char *截断输出(Config *cfg, const char *name, char *s) {
     int max = cfg->max_tool_output;
     if (max <= 0) max = 30000;
+    /* 读文件拿到的就是用户要的原文，截太狠等于白读 */
+    if (name && !strcmp(name, "读文件") && max < 读文件输出上限) max = 读文件输出上限;
     if ((int)strlen(s) <= max) return s;
 
     size_t cut = utf8_safe_len(s, (size_t)max);   /* 别把汉字切成两半 */
@@ -1271,6 +1266,13 @@ char *execute_tool(Session *s, const char *name, cJSON *args) {
             } else {
                 sb_printf(&sb, "恢复失败：%s", err[0] ? err : "没找到这个编号");
             }
+        } else if (!strcmp(action, "unfold")) {
+            s->折到 = 0;
+            s->折后输入 = 0;
+            free(s->折卡);
+            s->折卡 = NULL;
+            存盘(s);
+            sb_append(&sb, "已取消折叠，历史全部恢复原样（下一轮前缀会变，命中率掉一次）");
         } else if (!strcmp(action, "compress")) {
             int keep = arg_int(args, "keep_recent", s->cfg->keep_turns);
             const char *强调 = arg_str(args, "强调", "保留关键决定、文件路径、未完成事项");
@@ -1280,7 +1282,7 @@ char *execute_tool(Session *s, const char *name, cJSON *args) {
                 sb_append(&sb, "没有可压缩的内容（保留轮数太少，或已压过）");
             }
         } else {
-            sb_append(&sb, "action 只能是 status / search / decompress / compress");
+            sb_append(&sb, "action 只能是 status / search / decompress / compress / unfold");
         }
         return sb_take(&sb);
     }
@@ -1306,9 +1308,12 @@ char *execute_tool(Session *s, const char *name, cJSON *args) {
  * ============================================================ */
 
 long long session_context_used(Session *s) {
-    /* 上游报的 usage 是 bili 折叠后的数字，看不到本地图片体积；
-     * 取本地估算和上游 usage 的较大值，图多了压缩阈值才会真触发。 */
-    long long 本地 = compress_estimate_tokens(s->messages);
+    /* 上游报的 usage 看不到本地图片体积；取本地估算和上游 usage 的较大值，
+     * 图多了压缩阈值才会真触发。 */
+    /* 只数真会发出去的部分（折卡 + messages[折到..]）：
+     * 数整个数组会把已折叠的老消息算进去，折叠后虚高两倍，
+     * 连带 context_ratio 虚高、清理门槛抬高、calibrate 把分母越推越大。 */
+    long long 本地 = compress_estimate_tokens(s->messages, s->折到, s->折卡);
     if (s->有请求用量 || s->上下文tokens > 0)
         return s->上下文tokens > 本地 ? (long long)s->上下文tokens : 本地;
     return 本地;
@@ -1323,9 +1328,55 @@ static int session_clean(Session *s) {
                                 s->cfg->clean_max_chars);
 }
 
+static int 找cut(Session *s, int 保留轮) {
+    if (!s || !s->messages) return 0;
+    if (保留轮 < 1) 保留轮 = 1;
+    int n = cJSON_GetArraySize(s->messages);
+    int 见 = 0;
+    for (int i = n - 1; i >= 0; i--) {
+        cJSON *m = cJSON_GetArrayItem(s->messages, i);
+        cJSON *ro = cJSON_GetObjectItem(m, "role");
+        if (!cJSON_IsString(ro) || strcmp(ro->valuestring, "user") != 0) continue;
+        /* 归档标记/折卡那条不算一轮 */
+        cJSON *ct = cJSON_GetObjectItem(m, "content");
+        if (cJSON_IsString(ct) && ct->valuestring && str_starts(ct->valuestring, ARCHIVE_BEGIN)) continue;
+        见++;
+        if (见 >= 保留轮) return i;
+    }
+    return 0;
+}
+
+static int 找cut(Session *s, int 保留轮);
+
 int session_compress_auto(Session *s) {
     double r = session_context_ratio(s);
     int 做了 = 0;
+
+    /* 9.0.11 游标式大折：上一次真请求的 input tokens 过线就折一次（攒够了才折）
+     *
+     * 9.1.1：折完必须再涨够 FOLD_GROWTH 才允许折第二次。
+     * 折一次会把折卡和后半段历史整个改写，服务端前缀缓存从那里断掉；
+     * 一晚上连折 8 次，命中率就一路掉到 11%。给了增长门槛，折完能稳一段。 */
+    {
+        int p_in = g_obs_上次输入 > 0 ? g_obs_上次输入 : s->输入;
+        int 增长门槛 = s->cfg->fold_growth > 0 ? s->cfg->fold_growth : 0;
+        int 涨够了 = (s->折后输入 <= 0) || (p_in - s->折后输入 >= 增长门槛);
+        if (p_in >= s->cfg->fold_tokens && 涨够了) {
+            int 保留轮 = s->cfg->fold_keep_turns > 0 ? s->cfg->fold_keep_turns : 3;
+            int cut = 找cut(s, 保留轮);
+            if (cut > s->折到 && compress_fold_cursor(s, cut)) {
+                s->折后输入 = p_in;
+                存盘(s);
+                if (s->cb.on_tool) {
+                    char b[128];
+                    snprintf(b, sizeof(b), "上下文折到第 %d/%d 条", s->折到,
+                             cJSON_GetArraySize(s->messages));
+                    s->cb.on_tool("上下文折叠", b, s->cb.ud);
+                }
+                return 1;
+            }
+        }
+    }
 
     /*
      * 第一级：清理。
@@ -1352,6 +1403,8 @@ int session_compress_auto(Session *s) {
         int 门槛 = (int)(已用 / 12);  /* 两个 int 计数之和除以 12 可安全放入 int */
         if (门槛 < 3000) 门槛 = 3000;
 
+        /* 放在判断之前是有意的：这一轮即使因为「省得不够」被跳过，
+         * 也算评估过一次，冷却归零，要再等 CLEAN_INTERVAL 条消息才会重算。 */
         s->上次清理消息数 = 消息数;
 
         if (r < s->cfg->archive_at && 预计 < 门槛) {
@@ -1571,6 +1624,15 @@ static int session_archive_with(Session *s, const char *强调, int keep) {
         s->messages = keep_msgs;
         keep_msgs = NULL;
         s->上次归档消息数 = cJSON_GetArraySize(s->messages);
+        /*
+         * 归档已经把老消息写成摘要，数组也砍成新的了 —— 折叠游标必须一起清零。
+         * 不清的话「折到」还是老数组的下标（比如 295），而 messages 只剩 20 条，
+         * compress_render_messages 里 from 被夹到 20，发出去的只有折卡，历史全丢。
+         */
+        s->折到 = 0;
+        s->折后输入 = 0;
+        free(s->折卡);
+        s->折卡 = NULL;
         成功 = 1;
         写压缩快照(s, to_archive);
 
@@ -1738,6 +1800,8 @@ char *session_context_status(Session *s) {
               上限 > 0 ? (double)已用 / 上限 * 100 : 0);
     sb_printf(&sb, "阈值：清理 %d / 归档 %d token\n",
               (int)(上限 * s->cfg->clean_at), (int)(上限 * s->cfg->archive_at));
+    sb_printf(&sb, "折卷：到第 %d 条（折卡 %zu 字，阈值 %d token）\n", s->折到,
+              s->折卡 ? strlen(s->折卡) : (size_t)0, s->cfg->fold_tokens);
 
     char 目录[MAX_PATH_LEN];
     snprintf(目录, sizeof(目录), "%s/05-交接/上下文", s->cfg->workspace);
@@ -2053,7 +2117,12 @@ static int 预算tokens(const Config *c) {
  * 想省钱又不丢细节，这一招最有效——需要时模型自己「读文件」。
  */
 static char *落盘大输出(Session *s, const char *name, char *result) {
-    if (!result || !s->cfg->spill_chars || (int)strlen(result) <= s->cfg->spill_chars)
+    int 门槛 = s->cfg->spill_chars;
+    /* 读文件读的是用户要的原文，别动不动就折成头尾提示。
+     * 门槛跟 截断输出() 的 30000 对齐：以前这里 20000、那边 30000，
+     * 20000~30000 之间的结果先被落盘砍成头尾，那个 30000 永远走不到。 */
+    if (name && !strcmp(name, "读文件") && 门槛 < 读文件输出上限) 门槛 = 读文件输出上限;
+    if (!result || !门槛 || (int)strlen(result) <= 门槛)
         return result;
 
     /*
@@ -2062,8 +2131,8 @@ static char *落盘大输出(Session *s, const char *name, char *result) {
      * 落盘后反而比原文长，白写一个文件还多花钱。
      */
     size_t 总 = strlen(result);
-    size_t 头len = utf8_safe_len(result, (size_t)(s->cfg->spill_chars / 2));
-    size_t 尾len = (size_t)(s->cfg->spill_chars / 8);
+    size_t 头len = utf8_safe_len(result, (size_t)(门槛 / 2));
+    size_t 尾len = (size_t)(门槛 / 8);
     if (尾len > 总 - 头len) 尾len = 0;
     if (头len + 尾len + 160 >= 总) return result;
 
@@ -2100,6 +2169,50 @@ static char *落盘大输出(Session *s, const char *name, char *result) {
     free(result);
     free(full);
     return sb_take(&out);
+}
+
+/*
+ * 落盘原文的过期清理。
+ *
+ * 03-临时/工具原文/ 和 03-临时/回复原文/ 只增不减：一个长会话下来上千个文件、
+ * 十来兆，越攒越多也不影响功能，但总有一天会把工作区的空间吃掉。
+ * 规则：按修改时间留最新的 keep 个，其余删掉 —— 会话里可能还在引用它们，
+ * 所以只在开新会话时清，且保底留 keep 个。
+ */
+static void 清落盘原文(const Config *cfg, const char *rel, int keep) {
+    if (keep < 1) return;
+    char 目录[MAX_PATH_LEN];
+    snprintf(目录, sizeof(目录), "%s/%s", cfg->workspace, rel);
+    char **names = NULL;
+    int n = 0;
+    if (list_dir(目录, &names, &n) != 0 || n <= keep) return;
+
+    struct 落盘项 { char 名[128]; long 时间; };
+    struct 落盘项 *项 = calloc((size_t)n, sizeof(*项));
+    if (!项) { free_list(names, n); return; }
+
+    int 收 = 0;
+    for (int i = 0; i < n; i++) {
+        char 全[MAX_PATH_LEN * 2];
+        if (snprintf(全, sizeof(全), "%s/%s", 目录, names[i]) >= (int)sizeof(全)) continue;
+        struct stat st;
+        if (stat(全, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        snprintf(项[收].名, sizeof(项[收].名), "%s", names[i]);
+        项[收].时间 = (long)st.st_mtime;
+        收++;
+    }
+    free_list(names, n);
+
+    for (int i = 0; i < 收; i++)
+        for (int j = i + 1; j < 收; j++)
+            if (项[j].时间 < 项[i].时间) { struct 落盘项 t = 项[i]; 项[i] = 项[j]; 项[j] = t; }
+
+    for (int i = 0; i < 收 - keep; i++) {
+        char 全[MAX_PATH_LEN * 2];
+        if (snprintf(全, sizeof(全), "%s/%s", 目录, 项[i].名) >= (int)sizeof(全)) continue;
+        unlink(全);
+    }
+    free(项);
 }
 
 /*
@@ -2547,12 +2660,9 @@ static void 生成标题(Session *s) {
     }
 }
 
-/* 拼请求时只把最近几轮消息里的图片真的发给模型（只改发给模型的副本，会话文件里的原图不动）。
- * 图片是 base64 内联的，历史里全留着每轮请求都要重发几 MB 的 body。 */
+/* 图只在收到它的那一轮真发给模型：一轮结束后永久折成带路径的文字占位（见 折叠全部图）。
+ * 不设体积上限、不按轮数重算，也不把 base64 留在会话文件里。 */
 #define 请求图片上限 10           /* 单条消息最多带几张图 */
-#define 图片保留轮数_默认 2      /* 只有最近 2 轮里的图真发，更早的换占位 */
-#define 图片体积上限_默认 (6 * 1024 * 1024)
-#define 图片体积硬顶_默认 (10 * 1024 * 1024)
 
 /* 一个内容数组里有几张图 */
 static int 数图片片段(const cJSON *parts) {
@@ -2567,123 +2677,72 @@ static int 数图片片段(const cJSON *parts) {
 }
 
 /* 一条消息里有几张图 */
-static int 数图片(const cJSON *msg) {
-    return 数图片片段(cJSON_GetObjectItemCaseSensitive(msg, "content"));
-}
-
-/* 一条消息里图片 base64 的总字节数（只算 url 字符串长度） */
-static size_t 图片字节(const cJSON *msg) {
-    cJSON *c = cJSON_GetObjectItemCaseSensitive(msg, "content");
-    if (!cJSON_IsArray(c)) return 0;
-    size_t n = 0;
+/* 把一条消息里的图片永久折成带路径的文字占位（原地替换，base64 从内存和会话文件里一起消失）。
+ * 附图时紧跟 image part 插了「（图：<路径>）」，这里把路径并进占位，以后还能用「看图」重开。
+ * 返回折掉的图片张数。 */
+static int 折叠消息图(cJSON *msg) {
+    if (!msg) return 0;
+    cJSON *content = cJSON_GetObjectItemCaseSensitive(msg, "content");
+    if (!cJSON_IsArray(content) || 数图片片段(content) <= 0) return 0;
+    cJSON *parts = cJSON_CreateArray();
+    if (!parts) return 0;
+    int 折了 = 0, 跳过路径 = 0;
     cJSON *part = NULL;
-    cJSON_ArrayForEach(part, c) {
+    cJSON_ArrayForEach(part, content) {
         cJSON *type = cJSON_GetObjectItemCaseSensitive(part, "type");
-        if (!cJSON_IsString(type) || strcmp(type->valuestring, "image_url")) continue;
-        cJSON *iu = cJSON_GetObjectItemCaseSensitive(part, "image_url");
-        cJSON *u = iu ? cJSON_GetObjectItemCaseSensitive(iu, "url") : NULL;
-        if (cJSON_IsString(u) && u->valuestring) n += strlen(u->valuestring);
-    }
-    return n;
-}
-
-/* 给每条消息标一个「该丢图」：从尾部往前数 role==assistant，数到第 保留轮数 个之后（更早）
- * 的消息里的图一律换占位。没有 assistant 的消息（首轮刚发的图）永远算最近。 */
-static int *算该丢图(cJSON *messages, int 保留轮数) {
-    int n = cJSON_GetArraySize(messages);
-    if (n <= 0) return NULL;
-    int *丢 = calloc((size_t)n, sizeof(int));
-    if (!丢) return NULL;
-    if (保留轮数 < 1) 保留轮数 = 1;
-    int 见过 = 0;
-    for (int i = n - 1; i >= 0; i--) {
-        cJSON *m = cJSON_GetArrayItem(messages, i);
-        cJSON *role = m ? cJSON_GetObjectItemCaseSensitive(m, "role") : NULL;
-        if (cJSON_IsString(role) && role->valuestring && !strcmp(role->valuestring, "assistant")) 见过++;
-        丢[i] = (见过 >= 保留轮数) ? 1 : 0;
-    }
-    return 丢;
-}
-
-/* 体积闸：不看估算，光数 base64 字节。从最旧的图开始整条丢，直到降到 上限 以内。
- * 整条丢到连最新那条都不剩时置 *新图也丢 = 1，调用方据此发通知。 */
-static void 体积闸(cJSON *messages, int *丢, size_t 上限, int *新图也丢) {
-    if (!messages || !丢 || 上限 == 0) return;
-    int n = cJSON_GetArraySize(messages);
-    size_t 总 = 0;
-    for (int i = 0; i < n; i++)
-        if (!丢[i]) 总 += 图片字节(cJSON_GetArrayItem(messages, i));
-    for (int i = 0; i < n && 总 > 上限; i++) {
-        if (丢[i]) continue;
-        size_t b = 图片字节(cJSON_GetArrayItem(messages, i));
-        if (!b) continue;
-        丢[i] = 1;
-        总 -= b;
-    }
-    if (新图也丢) {
-        int 最末 = -1;
-        for (int i = n - 1; i >= 0; i--)
-            if (图片字节(cJSON_GetArrayItem(messages, i)) > 0) { 最末 = i; break; }
-        *新图也丢 = 最末 >= 0 ? 丢[最末] : 0;
-    }
-}
-
-/* 造一条消息的副本，把所有图片换成带路径的文字占位；其余字段借引用，base64 不拷贝。
- * 附图时紧跟 image part 插了「（图：<路径>）」，这里取过来塞进占位，模型还能自己重看。 */
-static cJSON *请求消息去旧图(cJSON *msg) {
-    cJSON *copy = cJSON_CreateObject();
-    if (!copy) return NULL;
-    cJSON *f = NULL;
-    cJSON_ArrayForEach(f, msg) {
-        if (!strcmp(f->string, "content") && cJSON_IsArray(f)) {
-            cJSON *parts = cJSON_CreateArray();
-            if (!parts || !cJSON_AddItemToObject(copy, "content", parts)) {
-                cJSON_Delete(parts); cJSON_Delete(copy); return NULL;
+        int 是图 = cJSON_IsString(type) && !strcmp(type->valuestring, "image_url");
+        if (跳过路径) {
+            cJSON *t = cJSON_GetObjectItemCaseSensitive(part, "text");
+            跳过路径 = 0;
+            if (cJSON_IsString(type) && !strcmp(type->valuestring, "text") &&
+                cJSON_IsString(t) && t->valuestring && str_starts(t->valuestring, "（图："))
+                continue;      /* 路径已经印进占位里了，这一条不用留 */
+        }
+        if (是图) {
+            char 占位[1200];
+            const char *路径 = NULL;
+            cJSON *nx = part->next;
+            cJSON *nt = nx ? cJSON_GetObjectItemCaseSensitive(nx, "type") : NULL;
+            cJSON *ntext = nx ? cJSON_GetObjectItemCaseSensitive(nx, "text") : NULL;
+            if (cJSON_IsString(nt) && !strcmp(nt->valuestring, "text") &&
+                cJSON_IsString(ntext) && ntext->valuestring &&
+                str_starts(ntext->valuestring, "（图：")) {
+                路径 = ntext->valuestring;
+                跳过路径 = 1;
             }
-            int 跳过路径 = 0;
-            cJSON *part = NULL;
-            cJSON_ArrayForEach(part, f) {
-                cJSON *type = cJSON_GetObjectItemCaseSensitive(part, "type");
-                int 是图 = cJSON_IsString(type) && !strcmp(type->valuestring, "image_url");
-                if (跳过路径) {
-                    cJSON *t = cJSON_GetObjectItemCaseSensitive(part, "text");
-                    跳过路径 = 0;
-                    if (cJSON_IsString(type) && !strcmp(type->valuestring, "text") &&
-                        cJSON_IsString(t) && t->valuestring && str_starts(t->valuestring, "（图："))
-                        continue;      /* 路径已经印进占位里了，这一条不用再发 */
-                }
-                if (是图) {
-                    char 占位[1200];
-                    const char *路径 = NULL;
-                    cJSON *nx = part->next;
-                    cJSON *nt = nx ? cJSON_GetObjectItemCaseSensitive(nx, "type") : NULL;
-                    cJSON *ntext = nx ? cJSON_GetObjectItemCaseSensitive(nx, "text") : NULL;
-                    if (cJSON_IsString(nt) && !strcmp(nt->valuestring, "text") &&
-                        cJSON_IsString(ntext) && ntext->valuestring &&
-                        str_starts(ntext->valuestring, "（图：")) {
-                        路径 = ntext->valuestring;
-                        跳过路径 = 1;
-                    }
-                    if (路径)
-                        snprintf(占位, sizeof(占位), "［旧图已省略%s—— 要看用「看图」工具重开］", 路径);
-                    else
-                        snprintf(占位, sizeof(占位),
-                                 "［旧图已省略，需要时用「看图」工具重看原图］");
-                    cJSON *ph = cJSON_CreateObject();
-                    if (!ph || !cJSON_AddStringToObject(ph, "type", "text") ||
-                        !cJSON_AddStringToObject(ph, "text", 占位) ||
-                        !cJSON_AddItemToArray(parts, ph)) {
-                        cJSON_Delete(ph); cJSON_Delete(copy); return NULL;
-                    }
-                } else if (!cJSON_AddItemReferenceToArray(parts, part)) {
-                    cJSON_Delete(copy); return NULL;
-                }
+            if (路径)
+                snprintf(占位, sizeof(占位), "［图已看过%s—— 要看用「看图」工具重开］", 路径);
+            else
+                snprintf(占位, sizeof(占位), "［图已看过，需要时用「看图」工具重看原图］");
+            cJSON *ph = cJSON_CreateObject();
+            if (!ph || !cJSON_AddStringToObject(ph, "type", "text") ||
+                !cJSON_AddStringToObject(ph, "text", 占位) ||
+                !cJSON_AddItemToArray(parts, ph)) {
+                cJSON_Delete(ph); cJSON_Delete(parts); return 0;
             }
-        } else if (!cJSON_AddItemReferenceToObject(copy, f->string, f)) {
-            cJSON_Delete(copy); return NULL;
+            折了++;
+        } else {
+            cJSON *copy = cJSON_Duplicate(part, 1);
+            if (!copy || !cJSON_AddItemToArray(parts, copy)) {
+                cJSON_Delete(copy); cJSON_Delete(parts); return 0;
+            }
         }
     }
-    return copy;
+    if (!折了) { cJSON_Delete(parts); return 0; }
+    if (!cJSON_ReplaceItemInObjectCaseSensitive(msg, "content", parts)) {
+        cJSON_Delete(parts); return 0;   /* 失败就保留原样，不能把内容丢了 */
+    }
+    return 折了;
+}
+
+/* 把历史里所有图片折成占位。返回改动过的消息条数。 */
+static int 折叠全部图(cJSON *messages) {
+    if (!cJSON_IsArray(messages)) return 0;
+    int 变了 = 0;
+    cJSON *m = NULL;
+    cJSON_ArrayForEach(m, messages)
+        if (折叠消息图(m) > 0) 变了++;
+    return 变了;
 }
 
 /* 工具「看图」附上的图片拼成一条 user 消息接在工具结果后面：
@@ -2808,8 +2867,8 @@ int session_attach_image(Session *s, const char *path, char *err, size_t errlen)
         if (err) snprintf(err, errlen, "内存不足");
         return -1;
     }
-    /* 图后面紧跟一条路径文字：以后真图被换成占位时，模型还能知道原图在哪。
-     * 拼请求时 请求消息去旧图() 会把这两条并成一条占位文字。 */
+    /* 图后面紧跟一条路径文字：这一轮结束后 折叠全部图() 会把图和这条路径并成一条
+     * 占位文字，模型以后还能凭路径用「看图」工具重开原图。 */
     char 标签文字[1200];
     snprintf(标签文字, sizeof(标签文字), "（图：%s）", path);
     cJSON *标签 = cJSON_CreateObject();
@@ -2938,34 +2997,9 @@ int session_send(Session *s, const char *input) {
         if (!ready) cJSON_Delete(sys);
         free(sysprompt);
 
-        /* 只有最近 IMAGE_KEEP_TURNS 轮里的图真发给模型，更早的换占位文字（会话文件不动）；
-         * 再按 base64 总字节数压一道，超过 IMAGE_BODY_MAX 就连新一点的图也丢。 */
-        int 保留轮数 = s->cfg->image_keep_turns > 0 ? s->cfg->image_keep_turns : 图片保留轮数_默认;
-        size_t 上限 = s->cfg->image_body_max > 0
-                          ? (size_t)s->cfg->image_body_max * 1024
-                          : 图片体积上限_默认;
-        int *该丢 = 算该丢图(s->messages, 保留轮数);
-        int 新图也丢 = 0;
-        体积闸(s->messages, 该丢, 上限, &新图也丢);
-        if (新图也丢) {
-            通知(s, "系统", "图片太大，连最近发的图都发不出去，已全部省略；要看就让我重开原图");
-        }
-        int mi = 0;
-        cJSON *mm = NULL;
-        cJSON_ArrayForEach(mm, s->messages) {
-            int 丢 = 该丢 && 该丢[mi];
-            mi++;
-            if (!ready) break;
-            if (丢 && 数图片(mm) > 0) {
-                cJSON *copy = 请求消息去旧图(mm);
-                if (!copy) { ready = 0; break; }
-                ready = cJSON_AddItemToArray(req, copy);
-                if (!ready) cJSON_Delete(copy);
-            } else {
-                ready = cJSON_AddItemReferenceToArray(req, mm);
-            }
-        }
-        free(该丢);
+        /* 图片已在每轮结束时折成带路径的占位（见 折叠全部图），历史里不再有 base64，
+         * 拼请求时把消息原样引用过去即可。 */
+        if (ready) ready = compress_render_messages(s, req);
         if (!ready) {
             cJSON_Delete(req);
             通知(s, "系统", "无法构造完整请求，已停止发送");
@@ -2974,9 +3008,13 @@ int session_send(Session *s, const char *input) {
         }
 
         LLMResult r;
+        写压缩观测(s);
         int rc = llm_chat(s->cfg, req, tools, 转发思考, 转发正文, s, &r);
         cJSON_Delete(req);
         写用量日志(s, &r);
+        g_obs_上次输入 = r.input_tokens;
+        g_obs_上次缓存 = r.cached_tokens_known ? r.cached_tokens : 0;
+        compress_calibrate(compress_estimate_tokens(s->messages, s->折到, s->折卡), r.input_tokens);
 
         if (rc != 0) {
             if (rc == LLM_CANCELLED) {
@@ -3218,7 +3256,7 @@ int session_send(Session *s, const char *input) {
             if (result && s->cb.on_tool_result)
                 s->cb.on_tool_result(name, result, s->cb.ud);
             if (result) result = 落盘大输出(s, name, result);
-            if (result) result = 截断输出(s->cfg, result);
+            if (result) result = 截断输出(s->cfg, name, result);
 
             /* 加 tool 消息 */
             cJSON *tm = 新历史消息("tool");
@@ -3254,6 +3292,9 @@ int session_send(Session *s, const char *input) {
         int 忽略 = 0;
         合并插话(s, &忽略);
     }
+    /* 图只在收到它的这一轮真发给模型；一轮结束就永久折成带路径的文字占位，
+     * 会话文件里不再留 base64，以后靠路径用「看图」重开。 */
+    折叠全部图(s->messages);
     cJSON_Delete(tools);
     if (存盘(s)) 出错 = 1;
     if (!完成 && !出错) {

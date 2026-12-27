@@ -127,6 +127,9 @@ typedef struct {
     char 面板横线[8], 面板竖线[8], 面板左中[8], 面板右中[8];
     int  左边距, 右边距;      /* 对话区左右缩进，默认 0 */
     int  消息间隔行;          /* 每条消息前空一行，默认 0 */
+    int  续行缩进模式;        /* 0=顶格 1=跟前缀同宽 2=固定列数 */
+    int  续行缩进列;
+    int  剥markdown;          /* 屏幕上剥掉 ** 和行首 #，默认 1 */
     char 窄屏收缩顺序[64];    /* 指标,标签,面板 */
     int  输入竖线;            /* 输入行左右竖线 */
     int  输入上边框;          /* 输入行上边框 */
@@ -526,15 +529,34 @@ static int 字符宽(const char *p, int n) {
     return n >= 3 ? 2 : 1;
 }
 
+/* 折满一行就换下一行；续行先挂着缩进，真正写字前才补，空行不留空格 */
+static void 折一行(TUI *t, StrBuf *cur, int color, int *当前宽, int *待缩, int 缩) {
+    加一行(t, cur->data, color);
+    sb_clear(cur);
+    *当前宽 = 0;
+    *待缩 = 缩;
+}
+
+static void 补缩进(StrBuf *cur, int *当前宽, int *待缩) {
+    while (*待缩 > 0) { sb_append_char(cur, ' '); (*当前宽)++; (*待缩)--; }
+}
+
 static void 加折行(TUI *t, const char *prefix, const char *text, int color) {
     int 宽 = t->cols - 2;
     if (宽 < 10) 宽 = 10;
+
+    /* 续行缩进由 界面.txt「续行缩进」决定：顶格 / 前缀（跟前缀同宽）/ 数字（固定列数） */
+    int 缩 = 0;
+    if (t->theme.续行缩进模式 == 1) 缩 = prefix ? display_width(prefix) : 0;
+    else if (t->theme.续行缩进模式 == 2) 缩 = t->theme.续行缩进列;
+    if (缩 > 宽 / 2) 缩 = 0;
 
     StrBuf cur;
     sb_init(&cur);
     if (prefix) sb_append(&cur, prefix);
 
     int 当前宽 = display_width(cur.data);
+    int 待缩 = 0;
     const char *p = text ? text : "";
 
     while (*p) {
@@ -543,6 +565,7 @@ static void 加折行(TUI *t, const char *prefix, const char *text, int color) {
             加一行(t, cur.data, color);
             sb_clear(&cur);
             当前宽 = 0;
+            待缩 = 缩;
             p++;
             continue;
         }
@@ -570,15 +593,17 @@ static void 加折行(TUI *t, const char *prefix, const char *text, int color) {
             continue;
         }
 
-        /* 其它 C0 控制符（	 除外）显示成空格，	 当成 4 列 */
+        /* 其它 C0 控制符（\t 除外）显示成空格，\t 当成 4 列 */
         if (c == '\t') {
+            补缩进(&cur, &当前宽, &待缩);
             int add = 4 - (当前宽 % 4);
-            while (add-- > 0 && 当前宽 < 宽) { sb_append_char(&cur, ' '); 当前宽++; }
+            while (add-- > 0 && 当前宽 + 待缩 < 宽) { sb_append_char(&cur, ' '); 当前宽++; }
             p++;
             continue;
         }
         if (c < 0x20 || c == 0x7f) {
-            if (当前宽 + 1 > 宽) { 加一行(t, cur.data, color); sb_clear(&cur); 当前宽 = 0; }
+            if (当前宽 + 待缩 + 1 > 宽 && 当前宽 + 待缩 > 0) 折一行(t, &cur, color, &当前宽, &待缩, 缩);
+            补缩进(&cur, &当前宽, &待缩);
             sb_append_char(&cur, ' ');
             当前宽++;
             p++;
@@ -588,17 +613,36 @@ static void 加折行(TUI *t, const char *prefix, const char *text, int color) {
         int n = utf8_next((const unsigned char *)p);
         int cw = 字符宽(p, n);
 
-        if (当前宽 + cw > 宽) {
-            加一行(t, cur.data, color);
-            sb_clear(&cur);
-            当前宽 = 0;
-        }
+        if (当前宽 + 待缩 + cw > 宽 && 当前宽 + 待缩 > 0) 折一行(t, &cur, color, &当前宽, &待缩, 缩);
+        补缩进(&cur, &当前宽, &待缩);
         sb_append_len(&cur, p, (size_t)n);
         当前宽 += cw;
         p += n;
     }
     if (cur.len || !text || !*text) 加一行(t, cur.data, color);
     sb_free(&cur);
+}
+
+/*
+ * 显示层剥掉 markdown 的记号：** 删掉、行首 #+ 删掉、行首 - 保留。
+ * 只影响屏幕上的样子，存盘和发给模型的原文一个字不动。
+ */
+static void 剥markdown(const char *text, StrBuf *out) {
+    sb_clear(out);
+    if (!text) return;
+    const char *p = text;
+    int 行首 = 1;
+    while (*p) {
+        if (*p == '\n') { sb_append_char(out, *p++); 行首 = 1; continue; }
+        if (行首) {
+            const char *q = p;
+            while (*q == '#') q++;
+            if (q > p && (*q == ' ' || *q == '\t')) { p = q + 1; continue; }
+            行首 = 0;
+        }
+        if (p[0] == '*' && p[1] == '*') { p += 2; continue; }
+        sb_append_char(out, *p++);
+    }
 }
 
 /* 从第 start 行起全部丢掉（流式重画用） */
@@ -736,7 +780,11 @@ static int 排状态(TUI *t, char 行[][512]) {
 
 /* token 数按量级换单位：小于 1000 原样，千位用 K，百万位用 M */
 static void 格式token(char *out, size_t n, int v, const char *单位) {
-    if (!strcmp(单位, "K"))       { snprintf(out, n, "%.1fK", v / 1000.0); return; }
+    if (!strcmp(单位, "K"))       {
+        if (v >= 100000) snprintf(out, n, "%.0fK", v / 1000.0);
+        else             snprintf(out, n, "%.1fK", v / 1000.0);
+        return;
+    }
     if (!strcmp(单位, "M"))       { snprintf(out, n, "%.2fM", v / 1000000.0); return; }
     /* auto：按量级自动换单位 */
     if (v < 1000)                 snprintf(out, n, "%d", v);
@@ -769,7 +817,7 @@ static char *下一个项(char **pp) {
 }
 
 /* 每个可选指标至多独占一行。布局和绘制共享相同的缓冲区类型。 */
-enum { 指标数 = 12 };
+enum { 指标数 = 11 };
 typedef struct { char 行[指标数][512]; } 指标行组;
 
 static int 排指标(TUI *t, 指标行组 *rows, int 上限) {
@@ -788,7 +836,7 @@ static int 排指标(TUI *t, 指标行组 *rows, int 上限) {
     else if (r >= c->clean_at) 标记 = " [将清理]";
     else if (r >= c->prompt_at) 标记 = " [建议写交接]";
 
-    char a[200], b[64] = "缓存命中 —", d[64], e[64], f[64] = "速度 —";
+    char a[200], b[64] = "缓存命中 —", e[64], f[64] = "速度 —";
     char g[64] = "首字 —", h[64], 未命中[64], 数字[32] = "—";
     snprintf(a, sizeof(a), "上下文 %.1fK/%.1fK %.1f%%",
              已用 / 1000.0, 预算 / 1000.0, r * 100.0);
@@ -799,10 +847,14 @@ static int 排指标(TUI *t, 指标行组 *rows, int 上限) {
         double 缓存率 = s->输入 ? 100.0 * s->缓存 / s->输入 : 0.0;
         snprintf(b, sizeof(b), "缓存命中 %.1f%%", 缓存率);
         格式token(数字, sizeof(数字), s->输入 - s->缓存, t->theme.数字单位);
+        if (s->输入 > 0)
+            snprintf(未命中, sizeof(未命中), "未命中 %s %.1f%%", 数字,
+                     100.0 * (s->输入 - s->缓存) / s->输入);
+        else
+            snprintf(未命中, sizeof(未命中), "未命中 %s", 数字);
+    } else {
+        snprintf(未命中, sizeof(未命中), "未命中 %s", 数字);
     }
-    snprintf(未命中, sizeof(未命中), "未命中 %s", 数字);
-    格式token(数字, sizeof(数字), s->输入, t->theme.数字单位);
-    snprintf(d, sizeof(d), "读取 %s", 数字);
     格式token(数字, sizeof(数字), s->输出, t->theme.数字单位);
     snprintf(e, sizeof(e), "输出 %s", 数字);
     if (s->有首字) {
@@ -816,10 +868,10 @@ static int 排指标(TUI *t, 指标行组 *rows, int 上限) {
      * 指标栏显示哪些项由 配置/界面.txt 的「指标栏显示」决定，
      * 逗号分隔；写错的项直接忽略，不会崩也不会吞内容。
      */
-    const char *全部[指标数] = {a, b, d, e, f, g, h, c->model, c->reasoning, 未命中, 窗口字, 标记字};
-    static const char *键[指标数] = {"上下文", "缓存", "读取", "输出", "速度", "首字", "阈值", "模型", "思考", "未命中", "窗口", "标记"};
-    /* 旧叫法继续认，避免老配置失效 */
-    static const char *旧名[指标数] = {"", "缓存命中", "入", "出", "", "", "归档阈值", "", "", "未命中输入", "", ""};
+    const char *全部[指标数] = {a, b, e, f, g, h, c->model, c->reasoning, 未命中, 窗口字, 标记字};
+    static const char *键[指标数] = {"上下文", "缓存", "输出", "速度", "首字", "阈值", "模型", "思考", "未命中", "窗口", "标记"};
+    /* 旧叫法继续认，避免老配置失效（「入」是删掉的「读取」项，写了直接忽略） */
+    static const char *旧名[指标数] = {"", "缓存命中", "出", "", "", "归档阈值", "", "", "未命中输入", "", ""};
     const char *片段[指标数];
     int 选中[指标数];
     int 数 = 0;
@@ -839,11 +891,11 @@ static int 排指标(TUI *t, 指标行组 *rows, int 上限) {
     int 有上下文 = 0, 有窗口 = 0, 有标记 = 0;
     for (int i = 0; i < 数; i++) {
         if (选中[i] == 0) 有上下文 = 1;
-        if (选中[i] == 10) 有窗口 = 1;
-        if (选中[i] == 11) 有标记 = 1;
+        if (选中[i] == 9) 有窗口 = 1;
+        if (选中[i] == 10) 有标记 = 1;
     }
-    if (有上下文 && !有窗口 && 数 < 指标数) { 片段[数] = 窗口字; 选中[数++] = 10; }
-    if (有上下文 && !有标记 && *标记 && 数 < 指标数) { 片段[数] = 标记字; 选中[数++] = 11; }
+    if (有上下文 && !有窗口 && 数 < 指标数) { 片段[数] = 窗口字; 选中[数++] = 9; }
+    if (有上下文 && !有标记 && *标记 && 数 < 指标数) { 片段[数] = 标记字; 选中[数++] = 10; }
 
     int 宽 = (t->有面板 && t->有竖线) ? t->cols - 2 : t->cols;
     int n = 折片段(rows->行, 上限, 宽, 片段, 数);
@@ -851,9 +903,9 @@ static int 排指标(TUI *t, 指标行组 *rows, int 上限) {
 
     /*
      * 高度不够就整项丢弃，绝不截断成「…」。
-     * 先丢最不重要的：模型 → 阈值 → 未命中 → 首字 → 速度 → 输出 → 读取 → 缓存命中 → 上下文。
+     * 先丢最不重要的：模型 → 阈值 → 未命中 → 标记 → 窗口 → 首字 → 速度 → 输出 → 缓存命中 → 上下文。
      */
-    static const int 丢弃顺序[] = {7, 6, 9, 11, 10, 5, 4, 3, 2, 1, 0};
+    static const int 丢弃顺序[] = {6, 5, 8, 10, 9, 4, 3, 2, 1, 0};
     for (size_t k = 0; k < sizeof(丢弃顺序) / sizeof(丢弃顺序[0]) && 数 > 1; k++) {
         int 目标 = 丢弃顺序[k];
         int at = -1;
@@ -1194,7 +1246,7 @@ static void 主题默认(Theme *th) {
     抄(th->思考中, sizeof(th->思考中), "思考中");
     抄(th->思考完成, sizeof(th->思考完成), "思考完成 {秒}s · Tab 查看");
 
-    抄(th->指标显示, sizeof(th->指标显示), "未命中输入,出,入,上下文,缓存,速度,模型,首字,阈值");
+    抄(th->指标显示, sizeof(th->指标显示), "未命中输入,上下文,模型,出,缓存,速度,首字,阈值");
 
     抄(th->标签输入, sizeof(th->标签输入), "输入");
     抄(th->标签状态, sizeof(th->标签状态), "状态");
@@ -1212,6 +1264,9 @@ static void 主题默认(Theme *th) {
     th->左边距 = 0;
     th->右边距 = 0;
     th->消息间隔行 = 0;
+    th->续行缩进模式 = 0;
+    th->续行缩进列 = 0;
+    th->剥markdown = 1;
     抄(th->窄屏收缩顺序, sizeof(th->窄屏收缩顺序), "指标,标签,面板");
     th->输入竖线 = 1;
     th->输入上边框 = 1;
@@ -1310,6 +1365,18 @@ static void 载入主题(TUI *t) {
         else if (!strcmp(k, "左边距")) { t->theme.左边距 = atoi(v); if (t->theme.左边距 < 0) t->theme.左边距 = 0; if (t->theme.左边距 > 8) t->theme.左边距 = 8; }
         else if (!strcmp(k, "右边距")) { t->theme.右边距 = atoi(v); if (t->theme.右边距 < 0) t->theme.右边距 = 0; if (t->theme.右边距 > 8) t->theme.右边距 = 8; }
         else if (!strcmp(k, "消息间隔行")) t->theme.消息间隔行 = config_parse_bool(v, t->theme.消息间隔行);
+        else if (!strcmp(k, "续行缩进")) {
+            if (!strcmp(v, "前缀") || !strcmp(v, "prefix")) t->theme.续行缩进模式 = 1;
+            else if (!strcmp(v, "顶格") || !strcmp(v, "none") || !strcmp(v, "0")) t->theme.续行缩进模式 = 0;
+            else {
+                int n = atoi(v);
+                if (n < 0) n = 0;
+                if (n > 8) n = 8;
+                t->theme.续行缩进模式 = 2;
+                t->theme.续行缩进列 = n;
+            }
+        }
+        else if (!strcmp(k, "剥markdown")) t->theme.剥markdown = config_parse_bool(v, t->theme.剥markdown);
         else if (!strcmp(k, "窄屏收缩顺序")) 抄(t->theme.窄屏收缩顺序, sizeof(t->theme.窄屏收缩顺序), v);
 
         else if (!strcmp(k, "输入边框")) {
@@ -1783,8 +1850,17 @@ void ui_on_text(const char *who, const char *text, void *ud) {
     char prefix[64];
     snprintf(prefix, sizeof(prefix), "%s: ", who);
 
-    if (color == COL_TOOL) 加折行(t, "", text, color);
-    else 加折行(t, prefix, text, color);
+    /* 屏幕上按开关剥掉 markdown 记号，日志里仍写原文 */
+    StrBuf 净;
+    sb_init(&净);
+    const char *显示文 = text;
+    if (t->theme.剥markdown) {
+        剥markdown(text, &净);
+        if (净.data && 净.len) 显示文 = 净.data;
+    }
+    if (color == COL_TOOL) 加折行(t, "", 显示文, color);
+    else 加折行(t, prefix, 显示文, color);
+    sb_free(&净);
 
     日志加(t, "\n");
     日志加(t, who);
@@ -2105,7 +2181,11 @@ void ui_on_content(const char *frag, void *ud) {
 
     if (!t->看日志) {
         删到行(t, t->live_start);
-        加折行(t, "AI: ", t->live.data ? t->live.data : "", COL_AI);
+        StrBuf 净;
+        sb_init(&净);
+        const char *流文 = t->live.data ? t->live.data : "";
+        加折行(t, "AI: ", (t->theme.剥markdown && (剥markdown(流文, &净), 净.data)) ? 净.data : 流文, COL_AI);
+        sb_free(&净);
     }
     重绘(t);
 }
@@ -2333,7 +2413,15 @@ static void 打开会话ID(TUI *t, const char *id) {
         } else if (!strcmp(role->valuestring, "assistant")) {
             if (正文[0]) {
                 消息分隔(t, "AI");
-                加折行(t, "AI: ", 正文, COL_AI);
+                StrBuf 净;
+                sb_init(&净);
+                const char *回放文 = 正文;
+                if (t->theme.剥markdown) {
+                    剥markdown(正文, &净);
+                    if (净.data && 净.len) 回放文 = 净.data;
+                }
+                加折行(t, "AI: ", 回放文, COL_AI);
+                sb_free(&净);
             }
             cJSON *tcs = cJSON_GetObjectItem(m, "tool_calls");
             if (cJSON_IsArray(tcs)) {
@@ -2800,9 +2888,6 @@ static void 提交输入_内(TUI *t, int 自动续) {
 int ui_run(UI *ui) {
     TUI *t = (TUI *)ui->tui;
     if (!t) return 1;
-
-    /* 进界面前先确认本地代理在听；不在就尝试拉起（8.4.34） */
-    proxy_ensure_started(t->cfg);
 
     载入主题(t);
     commands_load(t->cfg);

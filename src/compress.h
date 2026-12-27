@@ -20,12 +20,17 @@
 #include "cJSON.h"
 #include "config.h"
 
+typedef struct Session Session;
+
 /* 输入预算为配置上限与窗口扣除输出预留后的较小值。 */
 int compress_input_budget(const Config *cfg);
 
-/* 粗估 token：中文约 1.5 字/token，混着取 2.5 */
-int compress_estimate_tokens(cJSON *messages);
-double compress_ratio_messages(cJSON *messages, int limit_tokens);
+/* 粗估 token：只数真会发出去的部分 —— 折卡 + messages[from..末尾)。
+ * from = 0、card = NULL 等于数整段历史。 */
+int compress_estimate_tokens(cJSON *messages, int from, const char *card);
+
+/* 一条消息里所有 tool_calls 的工具名（字符串数组，调用方 cJSON_Delete）；没有返回 NULL */
+cJSON *tool_call_names(cJSON *m);
 
 /*
  * 清理：把较早的工具结果截短。
@@ -67,5 +72,18 @@ char *compress_make_prompt(cJSON *to_archive, const char *existing_summary,
 /* 占位：归档标记 */
 #define ARCHIVE_BEGIN "<已归档>"
 #define ARCHIVE_END   "</已归档>"
+
+/* ============================================================
+ * 游标式大折（9.0.11）
+ * ============================================================ */
+
+/* 折卡 token 估算的分母自适应（初始 3.0，用真实 input_tokens 校准，夹 [3,12]） */
+void compress_calibrate(int est, int p_in);
+
+/* 把 messages[0..cut) 折成文本追加到 s->折卡 末尾，s->折到 = cut。返回 1 表示折了 */
+int compress_fold_cursor(Session *s, int cut);
+
+/* 拼请求：折卡（作 role=user 的 messages[0]）+ messages[折到..末尾) 原样引用。返回 0 失败 */
+int compress_render_messages(Session *s, cJSON *req);
 
 #endif

@@ -53,8 +53,6 @@ void config_init(Config *c) {
     c->handoff_every = 0;   /* 默认关闭自动交接：每 N 轮会多调一次模型；/handoff 可手动更新 */
     c->handoff_max_bytes = 12000;  /* 交接注入上限；8.4.27 及以前是硬编码 6000，太容易切掉硬规则 */
     c->vision = 1;
-    c->image_keep_turns = 2;
-    c->image_body_max = 6144;   /* KB */
     c->auto_title = 0;   /* 默认用首条消息作标题，避免额外付费请求。 */
     c->context_budget = 200000;   /* 小于常用上下文就会每轮清理，缓存崩 */
     c->spill_chars = 8000;
@@ -76,6 +74,10 @@ void config_init(Config *c) {
     c->clean_interval = 20;
     c->kernel_lock = 1;
     c->summary_max_chars = 800;
+    c->fold_tokens = 60000;
+    c->fold_growth = 15000;
+    c->card_max = 20000;      /* 折卡写到这个字数才自压，压一次丢一次中段 */
+    c->fold_keep_turns = 3;   /* 折叠保留的轮数，原先写死在代码里 */
 
     c->shell_confirm = 0;   /* 默认全放开：不再逐条确认 */
     c->tool_confirm = 0;
@@ -247,12 +249,14 @@ static int apply_kv(Config *c, const char *key, const char *val) {
     if (!strcmp(key, "MAX_TURNS")) return parse_int(val, 1, 1000, &c->max_turns);
     if (!strcmp(key, "HANDOFF_EVERY")) return parse_int(val, 0, 100, &c->handoff_every);
     if (!strcmp(key, "CONTEXT_BUDGET")) return parse_int(val, 0, 2000000, &c->context_budget);
+    if (!strcmp(key, "FOLD_TOKENS")) return parse_int(val, 1000, 10000000, &c->fold_tokens);
+    if (!strcmp(key, "FOLD_GROWTH")) return parse_int(val, 0, 10000000, &c->fold_growth);
+    if (!strcmp(key, "CARD_MAX")) return parse_int(val, 500, 200000, &c->card_max);
+    if (!strcmp(key, "FOLD_KEEP_TURNS")) return parse_int(val, 1, 100, &c->fold_keep_turns);
     if (!strcmp(key, "SPILL_CHARS")) return parse_int(val, 0, 1000000, &c->spill_chars);
     if (!strcmp(key, "REPLY_SPILL_CHARS")) return parse_int(val, 0, 1000000, &c->reply_spill_chars);
     if (!strcmp(key, "ARGS_SPILL_CHARS")) return parse_int(val, 0, 1000000, &c->args_spill_chars);
     if (!strcmp(key, "KEEP_TURNS")) return parse_int(val, 2, 100, &c->keep_turns);
-    if (!strcmp(key, "IMAGE_KEEP_TURNS")) return parse_int(val, 1, 20, &c->image_keep_turns);
-    if (!strcmp(key, "IMAGE_BODY_MAX")) return parse_int(val, 256, 51200, &c->image_body_max);
     if (!strcmp(key, "CLEAN_KEEP_TOOLS")) return parse_int(val, 1, 500, &c->clean_keep_tools);
     if (!strcmp(key, "CLEAN_MAX_CHARS")) return parse_int(val, 100, 100000, &c->clean_max_chars);
     if (!strcmp(key, "CLEAN_INTERVAL")) return parse_int(val, 1, 100, &c->clean_interval);
@@ -481,10 +485,16 @@ char *config_read_prompt(const Config *c) {
  * 危险命令
  * ============================================================ */
 
-/* 调用者传入空快照。没有自定义清单时直接使用静态兜底规则。 */
-static int read_policy(Config *c, int require_file) {
-    char path[MAX_PATH_LEN + sizeof("/配置/危险命令.txt")];
-    snprintf(path, sizeof(path), "%s/配置/危险命令.txt", c->workspace);
+/*
+ * 逐行读一个清单文件（一行一条前缀/规则），填进 *count 个字符串数组。
+ * 首尾空白已去掉；空行和 # 开头的行跳过。文件不存在时：
+ * require_file = 0 算成功（调用方走内置兜底），1 算失败。
+ * 返回 0 成功、-1 失败（调用了 config_free(c)）。
+ */
+static int 读清单(Config *c, char ***list, int *count, const char *rel,
+                   int require_file, int 失败时清空) {
+    char path[MAX_PATH_LEN + 64];
+    snprintf(path, sizeof(path), "%s/配置/%s", c->workspace, rel);
     FILE *file = open_regular(path);
     if (!file) return errno == ENOENT && !require_file ? 0 : -1;
 
@@ -496,60 +506,38 @@ static int read_policy(Config *c, int require_file) {
         if (memchr(line, '\0', (size_t)len)) break;
         char *rule = str_trim_inplace(line);
         if (!*rule || *rule == '#') continue;
-        if (c->dangerous_count == cap) {
+        if (*count == cap) {
             if (cap > INT_MAX / 2) break;
             int next = cap ? cap * 2 : 16;
-            if ((size_t)next > (size_t)-1 / sizeof(*c->dangerous)) break;
-            char **list = realloc(c->dangerous, (size_t)next * sizeof(*list));
-            if (!list) break;
-            c->dangerous = list;
+            if ((size_t)next > (size_t)-1 / sizeof(**list)) break;
+            char **grown = realloc(*list, (size_t)next * sizeof(**list));
+            if (!grown) break;
+            *list = grown;
             cap = next;
         }
         char *copy = str_dup(rule);
         if (!copy) break;
-        c->dangerous[c->dangerous_count++] = copy;
+        (*list)[(*count)++] = copy;
     }
     int complete = len < 0 && feof(file) && !ferror(file);
     free(line);
-    if (fclose(file) || !complete || (require_file && !c->dangerous_count)) {
-        config_free(c);
+    if (fclose(file) || !complete || (require_file && *count == 0)) {
+        if (失败时清空) config_free(c);
         return -1;
     }
     return 0;
 }
 
+/* 读 配置/危险命令.txt。没有自定义清单时返回 0，走内置兜底规则。 */
+static int read_policy(Config *c, int require_file) {
+    return 读清单(c, &c->dangerous, &c->dangerous_count, "危险命令.txt",
+                  require_file, 1);
+}
+
 /* 读 配置/受信命令.txt：一行一条前缀，不看文件内容只看开头（第 3 层白名单）。 */
 static int read_trusted(Config *c, int require_file) {
-    char path[MAX_PATH_LEN + sizeof("/配置/受信命令.txt")];
-    snprintf(path, sizeof(path), "%s/配置/受信命令.txt", c->workspace);
-    FILE *file = open_regular(path);
-    if (!file) return errno == ENOENT && !require_file ? 0 : -1;
-
-    int cap = 0;
-    char *line = NULL;
-    size_t size = 0;
-    ssize_t len;
-    while ((len = getline(&line, &size, file)) >= 0) {
-        if (memchr(line, '\0', (size_t)len)) break;
-        char *rule = str_trim_inplace(line);
-        if (!*rule || *rule == '#') continue;
-        if (c->trusted_count == cap) {
-            if (cap > INT_MAX / 2) break;
-            int next = cap ? cap * 2 : 16;
-            if ((size_t)next > (size_t)-1 / sizeof(*c->trusted)) break;
-            char **list = realloc(c->trusted, (size_t)next * sizeof(*list));
-            if (!list) break;
-            c->trusted = list;
-            cap = next;
-        }
-        char *copy = str_dup(rule);
-        if (!copy) break;
-        c->trusted[c->trusted_count++] = copy;
-    }
-    int complete = len < 0 && feof(file) && !ferror(file);
-    free(line);
-    if (fclose(file) || !complete || (require_file && !c->trusted_count)) return -1;
-    return 0;
+    return 读清单(c, &c->trusted, &c->trusted_count, "受信命令.txt",
+                  require_file, 0);
 }
 
 int config_is_dangerous(const Config *c, const char *command) {

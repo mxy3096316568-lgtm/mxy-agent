@@ -14,8 +14,6 @@
 #include "llm.h"
 #include <sys/stat.h>
 
-#define MAX_TOOL_CALLS 16
-
 typedef struct Session Session;
 
 /* 界面回调 */
@@ -42,7 +40,9 @@ struct Session {
     int    已用轮数;
     int    上次归档消息数;
     int    上次清理消息数;       /* 清理冷却：新增够多才再动历史，保护缓存 */
-    int    上轮输入;
+    int    折到;             /* 游标式大折：messages[0..折到) 已折进取折卡 */
+    int    折后输入;          /* 上次折叠时的 input tokens：没涨够 FOLD_GROWTH 就不再折（保护缓存） */
+    char   *折卡;            /* 折卡文本，NULL = 没折过 */
     int    交接已注入;      /* 交接文档只在第一轮注入一次 */
     int    标题已生成;      /* 自动标题只做一次 */
 
@@ -135,9 +135,6 @@ void hooks_poll(void);
 
 /* 非交互模式收尾：等所有钩子结束（有上限） */
 void hooks_wait(void);
-
-/* ENDPOINT 指向本机端口但没在听时，尝试拉起本地代理（8.4.34） */
-int  proxy_ensure_started(const Config *cfg);
 
 /* 取一条「钩子请求自动续」的输入；0 = 没有 */
 int  hooks_take_retry(char *out, size_t n);

@@ -45,7 +45,4 @@ void ui_on_tool(const char *name, const char *summary, void *ud);
 void ui_on_tool_result(const char *name, const char *result, void *ud);
 int  ui_confirm(const char *name, const char *detail, void *ud);
 
-/* 画指标栏 */
-void ui_draw_status(UI *ui, const char *state);
-
 #endif

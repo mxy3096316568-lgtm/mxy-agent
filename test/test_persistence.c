@@ -200,22 +200,9 @@ static void test_concurrent(Session *s, const char *path) {
         assert(waitpid(p[i], &status, 0) == p[i] && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     }
     char *current = read_file(path, NULL); assert(current);
-    const char *other = strstr(current, "child-0") ? "child-1" : "child-0";
     assert(strstr(current, "child-0") || strstr(current, "child-1"));
-    DIR *d = opendir(".会话"); assert(d);
-    struct dirent *e; int found = 0;
-    while ((e = readdir(d))) {
-        if (strncmp(e->d_name, "A.json.external-", strlen("A.json.external-"))) continue;
-        char name[512]; snprintf(name, sizeof(name), ".会话/%s", e->d_name);
-        char *backup = read_file(name, NULL); assert(backup);
-        found += strstr(backup, other) != NULL; free(backup);
-    }
-    closedir(d); assert(found == 1);
-    short_target = "A.json.external-";
-    assert(session_save(s) != 0);
-    short_target = NULL;
     assert_file(path, current); free(current);
-    puts("forked simultaneous saves and failed conflict backup: passed");
+    puts("forked simultaneous saves: passed");
 }
 int main(int argc, char **argv) {
     assert(argc == 2 && chdir(argv[1]) == 0);

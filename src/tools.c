@@ -1599,8 +1599,8 @@ const Tool g_tools[] = {
      "\"name\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"script\":{\"type\":\"string\"}},\"required\":[\"action\"]}",
      1, 工具_自动化},
 
-    {"上下文管理", "上下文压缩与找回。action：status 看用量和已压缩区间 / compress 把老对话压成摘要（keep_recent 保留最近几轮）/ decompress 恢复某区间原文（id）/ search 在压缩记录和落盘文件里搜关键词（keyword）。",
-     "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"status\",\"compress\",\"decompress\",\"search\"]},\"keep_recent\":{\"type\":\"integer\"},\"id\":{\"type\":\"integer\"},\"keyword\":{\"type\":\"string\"},\"强调\":{\"type\":\"string\"}},\"required\":[\"action\"]}",
+    {"上下文管理", "上下文压缩与找回。action：status 看用量和已压缩区间 / compress 把老对话压成摘要（keep_recent 保留最近几轮）/ decompress 恢复某区间原文（id）/ search 在压缩记录和落盘文件里搜关键词（keyword）/ unfold 取消折叠，把折掉的老对话全部恢复原样。",
+     "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"status\",\"compress\",\"decompress\",\"search\",\"unfold\"]},\"keep_recent\":{\"type\":\"integer\"},\"id\":{\"type\":\"integer\"},\"keyword\":{\"type\":\"string\"},\"强调\":{\"type\":\"string\"}},\"required\":[\"action\"]}",
      0, 工具_占位},
 
     {"看图", "看工作区里的一张图片（png/jpg/gif/webp）。图会作为图片附在工具结果后面发给模型，看懂后再回答。分析截图、Godot 渲染图、界面截图时用。",

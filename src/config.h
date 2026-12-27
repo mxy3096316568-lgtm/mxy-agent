@@ -32,8 +32,6 @@ typedef struct {
     int  handoff_every;        /* 每几轮更新交接 */
     int  handoff_max_bytes;    /* 交接文档注入上限，超了截断；默认 12000 */
     int  vision;               /* 允许把本地图片随消息发送（多模态） */
-    int  image_keep_turns;     /* 只有最近几轮消息里的图真发给模型，默认 2 */
-    int  image_body_max;       /* 图片 base64 总量上限（KB），默认 6144 = 6MB */
     int  auto_title;           /* 1 = 自动给会话起标题 */
     int  context_budget;       /* 每轮输入 token 预算；0 = 用 CONTEXT_K */
     int  spill_chars;          /* 工具输出超过多少字符就落盘，0 = 不落盘 */
@@ -50,6 +48,10 @@ typedef struct {
     int  clean_interval;       /* 清理冷却：新增几条消息才允许再清理，默认 20 */
     int  kernel_lock;          /* 内核保护：默认开，防止模型把本体改坏 */
     int  summary_max_chars;    /* 摘要字数上限，默认 800 */
+    int  fold_tokens;         /* 游标式大折阈值（上次请求 input tokens），默认 60000 */
+    int  fold_growth;          /* 软档：距上次折后增长这么多 token 才再折，默认 15000 */
+    int  card_max;             /* 折卡字数上限，超出自我压缩，默认 20000 */
+    int  fold_keep_turns;      /* 折叠时保留最近多少轮原文，默认 3 */
 
     /* 工作区 */
     char workspace[MAX_PATH_LEN];

@@ -24,7 +24,8 @@ int memory_save_session(const Config *cfg, const char *sid,
 /* version 取自实际读取或写入的同一文件。全零表示新会话。 */
 int memory_save_version(const Config *cfg, const char *sid, cJSON *messages,
                         const char *title, struct stat *version, int *conflict,
-                        unsigned long long *last_hash);
+                        unsigned long long *last_hash, int fold_to, const char *fold_card,
+                        int fold_in_at);
 cJSON *memory_load_version(const Config *cfg, const char *sid, struct stat *version);
 int memory_valid_messages(const cJSON *messages);
 /* 返回持锁的 fd，用 memory_unlock_target() 释放。 */
@@ -38,9 +39,6 @@ int memory_atomic_write(const char *path, const char *data, size_t len);
 
 /* 启动时清洗旧备份的非法 UTF-8，保留原始文件。 */
 void memory_repair_legacy_backups(const Config *cfg);
-/* 会话冲突备份太多时，把最旧的移到 05-交接/会话备份/（只移动，不删除）。
- * 返回移动的个数。 */
-int memory_archive_conflict_backups(const Config *cfg, int keep, int *总数);
 /* 找出另一个仍在运行的 MXY 进程号；没有返回 0。 */
 long memory_other_instance(const Config *cfg);
 

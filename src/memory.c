@@ -326,7 +326,8 @@ static unsigned long long 内容哈希(const char *s, size_t n) {
 
 int memory_save_version(const Config *cfg, const char *sid, cJSON *messages,
                         const char *title, struct stat *version, int *conflict,
-                        unsigned long long *last_hash) {
+                        unsigned long long *last_hash, int fold_to, const char *fold_card,
+                        int fold_in_at) {
     char path[MAX_PATH_LEN * 2], dir[MAX_PATH_LEN], now[32];
     if (会话路径(cfg, sid, path, sizeof(path)) || !memory_valid_messages(messages)) return -1;
     /* 空会话不落盘：以前每开一次 /new 就留一个空壳文件，删了还会再长出来 */
@@ -338,7 +339,10 @@ int memory_save_version(const Config *cfg, const char *sid, cJSON *messages,
     cJSON *root = cJSON_CreateObject();
     if (root && cJSON_AddStringToObject(root, "会话号", sid) &&
         cJSON_AddStringToObject(root, "标题", title ? title : "") &&
-        cJSON_AddStringToObject(root, "更新时间", now)) {
+        cJSON_AddStringToObject(root, "更新时间", now) &&
+        cJSON_AddNumberToObject(root, "折到", fold_to) &&
+        cJSON_AddStringToObject(root, "折卡", fold_card ? fold_card : "") &&
+        cJSON_AddNumberToObject(root, "折后输入", fold_in_at)) {
         cJSON *copy = cJSON_Duplicate(messages, 1);
         if (copy && cJSON_AddItemToObject(root, "消息", copy)) json = cJSON_Print(root);
         else cJSON_Delete(copy);
@@ -381,7 +385,7 @@ int memory_save_version(const Config *cfg, const char *sid, cJSON *messages,
 }
 
 int memory_save_session(const Config *cfg, const char *sid, cJSON *messages, const char *title) {
-    return memory_save_version(cfg, sid, messages, title, NULL, NULL, NULL);
+    return memory_save_version(cfg, sid, messages, title, NULL, NULL, NULL, 0, NULL, 0);
 }
 
 /* Android 共享存储可能禁止硬链接，因此原始字节另写一份。 */
@@ -499,60 +503,6 @@ long memory_other_instance(const Config *cfg) {
     }
     closedir(d);
     return 找到;
-}
-
-int memory_archive_conflict_backups(const Config *cfg, int keep, int *总数) {
-    if (总数) *总数 = 0;
-    if (keep < 1) keep = 20;
-    char dir[MAX_PATH_LEN];
-    config_session_dir(cfg, dir, sizeof(dir));
-    DIR *d = opendir(dir);
-    if (!d) return 0;
-
-    struct 条目 { char 名[256]; long 时间; };
-    struct 条目 *项 = NULL;
-    int n = 0, cap = 0;
-    struct dirent *e;
-    while ((e = readdir(d)) != NULL) {
-        const char *名字 = e->d_name;
-        if (名字[0] == '.' || !strstr(名字, ".json.external-")) continue;
-        if (n >= cap) {
-            cap = cap ? cap * 2 : 32;
-            struct 条目 *新 = realloc(项, sizeof(*项) * (size_t)cap);
-            if (!新) break;
-            项 = 新;
-        }
-        char 全[MAX_PATH_LEN * 2];
-        if (snprintf(全, sizeof(全), "%s/%s", dir, 名字) >= (int)sizeof(全)) continue;
-        struct stat st;
-        if (stat(全, &st) != 0 || !S_ISREG(st.st_mode)) continue;
-        snprintf(项[n].名, sizeof(项[n].名), "%s", 名字);
-        项[n].时间 = (long)st.st_mtime;
-        n++;
-    }
-    closedir(d);
-    if (总数) *总数 = n;
-    if (n <= keep) { free(项); return 0; }
-
-    /* 按时间旧的在前，保留最新 keep 个 */
-    for (int i = 0; i < n; i++)
-        for (int j = i + 1; j < n; j++)
-            if (项[j].时间 < 项[i].时间) { struct 条目 t = 项[i]; 项[i] = 项[j]; 项[j] = t; }
-
-    char 归档[MAX_PATH_LEN];
-    snprintf(归档, sizeof(归档), "%s/05-交接/会话备份", cfg->workspace);
-    int 移 = 0;
-    for (int i = 0; i < n - keep; i++) {
-        char 源[MAX_PATH_LEN * 2], 目标[MAX_PATH_LEN * 2];
-        if (snprintf(源, sizeof(源), "%s/%s", dir, 项[i].名) >= (int)sizeof(源)) continue;
-        if (mkdir_p(归档)) break;
-        if (snprintf(目标, sizeof(目标), "%s/%s", 归档, 项[i].名) >= (int)sizeof(目标)) continue;
-        struct stat 已存;
-        if (stat(目标, &已存) == 0) continue;          /* 绝不覆盖已有备份 */
-        if (rename(源, 目标) == 0) 移++;
-    }
-    free(项);
-    return 移;
 }
 
 void memory_repair_legacy_backups(const Config *cfg) {

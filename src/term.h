@@ -34,15 +34,6 @@ void term_restore_now(void);
 
 /* 颜色 */
 #define TC_RESET  "\033[0m"
-#define TC_BOLD   "\033[1m"
-#define TC_DIM    "\033[2m"
-#define TC_RED    "\033[31m"
-#define TC_GREEN  "\033[32m"
-#define TC_YELLOW "\033[33m"
-#define TC_BLUE   "\033[34m"
-#define TC_CYAN   "\033[36m"
-#define TC_WHITE  "\033[37m"
-#define TC_BG_BAR "\033[48;5;236m"
 
 /* 把字符串按显示宽度截断到 max_width 列（不切断 UTF-8） */
 void term_fit(const char *s, int max_width, char *out, size_t out_size);

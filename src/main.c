@@ -106,7 +106,6 @@ static int 一次性(Config *cfg, const char *prompt) {
     StrBuf 正文;
     sb_init(&正文);
     hooks_reset_retry();
-    proxy_ensure_started(cfg);   /* 本机代理没起时先拉起来（8.4.34） */
     int rc = session_send(s, prompt);
 
     /* -p 下钩子是异步的；先等它们跑完，退出码 99 才来得及生效。 */
@@ -538,7 +537,6 @@ static void 显示配置(Config *c, const char *名字) {
 static int 测试连接(Config *c) {
     printf("接口：%s\n模型：%s\n请求中…\n\n", c->endpoint, c->model);
     fflush(stdout);
-    proxy_ensure_started(c);
     return llm_diagnose(c);
 }
 
@@ -762,10 +760,6 @@ int main(int argc, char **argv) {
             }
         }
         memory_repair_legacy_backups(&cfg);
-        int 冲突总数 = 0;
-        int 移走 = memory_archive_conflict_backups(&cfg, 20, &冲突总数);
-        if (移走 > 0)
-            printf("已把 %d 个会话冲突备份移到 05-交接/会话备份/（未删除，共 %d 个）\n", 移走, 冲突总数);
     }
 
     if (只要检查) {

@@ -206,8 +206,7 @@ MAX_FILE_READ = 200000
 MAX_TOOL_OUTPUT = 15000
 
 # 每轮输入预算上限（token）。有效预算还受模型窗口和回复预留限制。
-# 8.4.33 起放到 800K：有 bili 代理做增量折叠时，mxy 自己别抢着整段重压
-# （整段重压会改写历史前缀，服务端缓存全废）。bili 不在时这个值仍能兜底。
+# 8.4.33 起放到 800K：别抢着整段重压，整段重压会改写历史前缀，服务端缓存全废。
 CONTEXT_BUDGET = 800000
 
 # 工具输出超过多少字符就落盘到 03-临时/工具原文/，
@@ -625,75 +624,6 @@ if [ -d "$PKG_DIR/templates/skills" ]; then
             ok "已生成：skills/$base"
         fi
     done
-fi
-
-# ---------- billion-context 压缩代理（可选，payload 存在才装） ----------
-# 为什么不塞进默认流程：它是可选的加速层，装不上也不该拦住 mxy 本身。
-# 三种来源依次找：包内 pkg/、工作区 自动化/bili/、$HOME/bili-src/
-BILI_PAYLOAD=""
-for cand in "$PKG_DIR/pkg/bili-payload.tar.gz" \
-            "$WORKSPACE/自动化/bili/bili-payload.tar.gz" \
-            "$HOME/bili-src/bili-payload.tar.gz"; do
-    [ -f "$cand" ] && { BILI_PAYLOAD="$cand"; break; }
-done
-
-if [ -n "$BILI_PAYLOAD" ]; then
-    title "压缩代理 billion-context"
-    say "找到 payload：$BILI_PAYLOAD"
-
-    if [ -f "$HOME/bili/app/billion-context/dist/index.js" ]; then
-        ok "已经装过了，检查启动状态"
-    else
-        say "解包到 $HOME/bili ..."
-        mkdir -p "$HOME/bili"
-        if tar xzf "$BILI_PAYLOAD" -C "$HOME"; then
-            # payload 里是 bili/ 这一层，直接解到 $HOME 就对了
-            chmod +x "$HOME/bili/bin/node" "$HOME/bili"/*.sh 2>/dev/null
-            NODEVER=$(LD_LIBRARY_PATH="$HOME/bili/lib" "$HOME/bili/bin/node" -v 2>&1)
-            case "$NODEVER" in
-                v*) ok "node $NODEVER 就绪" ;;
-                *)  warn "node 跑不起来：$NODEVER（代理装了但用不了，不影响 mxy）" ;;
-            esac
-        else
-            warn "解包失败，跳过压缩代理"
-        fi
-    fi
-
-    # 8.4.34：不管新装还是旧装，都确保代理这次真的在跑。
-    # 启动.sh 是幂等的：已经在跑会立刻返回，不会再起第二个。
-    if [ -f "$HOME/bili/启动.sh" ]; then
-        if [ ! -f "$HOME/.config/billion-context/billion-context.json" ] &&
-           [ -x "$HOME/bili/生成配置.sh" ]; then
-            MXY_WORKSPACE="$WORKSPACE" bash "$HOME/bili/生成配置.sh" >/dev/null 2>&1 \
-                && ok "bili 配置已生成" || warn "bili 配置生成失败"
-        fi
-        if bash "$HOME/bili/启动.sh" >/dev/null 2>&1; then
-            ok "代理运行中（127.0.0.1:8787）"
-        else
-            warn "代理没起来，稍后可手动 bash ~/bili/启动.sh"
-        fi
-
-        # 8.4.38：装好就默认接管。不接管等于白装——上下文照样涨到几十万，
-        # 每次请求都按未命中重算，省的这笔钱比代理多占的 18KB 大得多。
-        # 已经在接管状态时 生成配置.sh 会自己跳过，重复跑无副作用。
-        if [ -x "$HOME/bili/生成配置.sh" ]; then
-            if MXY_WORKSPACE="$WORKSPACE" bash "$HOME/bili/生成配置.sh" --接管 >/dev/null 2>&1; then
-                ok "已接管：请求走本地代理（老对话自动折叠）"
-            else
-                warn "接管没成功，稍后手动跑：bash ~/bili/生成配置.sh --接管"
-            fi
-        fi
-    fi
-
-    cat <<'BILITIP'
-
-  billion-context 已【接管】mxy：请求 → 127.0.0.1:8787 → 真上游。
-  反悔恢复直连：
-      bash ~/bili/启动.sh --停止 && bash ~/bili/生成配置.sh --还原
-  重新接管：
-      bash ~/bili/启动.sh && bash ~/bili/生成配置.sh --接管
-  代价：每次请求多注入 6 个压缩工具（约 +18KB），换来老对话自动折叠。
-BILITIP
 fi
 
 # ---------- 交接文档 ----------
