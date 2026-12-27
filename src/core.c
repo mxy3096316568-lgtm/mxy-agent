@@ -1306,8 +1306,12 @@ char *execute_tool(Session *s, const char *name, cJSON *args) {
  * ============================================================ */
 
 long long session_context_used(Session *s) {
-    if (s->有请求用量 || s->上下文tokens > 0) return s->上下文tokens;
-    return compress_estimate_tokens(s->messages);
+    /* 上游报的 usage 是 bili 折叠后的数字，看不到本地图片体积；
+     * 取本地估算和上游 usage 的较大值，图多了压缩阈值才会真触发。 */
+    long long 本地 = compress_estimate_tokens(s->messages);
+    if (s->有请求用量 || s->上下文tokens > 0)
+        return s->上下文tokens > 本地 ? (long long)s->上下文tokens : 本地;
+    return 本地;
 }
 
 double session_context_ratio(Session *s) {
@@ -2543,25 +2547,90 @@ static void 生成标题(Session *s) {
     }
 }
 
-/* 拼请求时历史里只带最近 10 张图（只改发给模型的副本，会话文件里的原图不动）。
- * 图片是 base64 内联的，全留着每轮请求都要重发几 MB 的 body。 */
-#define 请求图片上限 10
+/* 拼请求时只把最近几轮消息里的图片真的发给模型（只改发给模型的副本，会话文件里的原图不动）。
+ * 图片是 base64 内联的，历史里全留着每轮请求都要重发几 MB 的 body。 */
+#define 请求图片上限 10           /* 单条消息最多带几张图 */
+#define 图片保留轮数_默认 2      /* 只有最近 2 轮里的图真发，更早的换占位 */
+#define 图片体积上限_默认 (6 * 1024 * 1024)
+#define 图片体积硬顶_默认 (10 * 1024 * 1024)
 
-/* 一条消息里有几张图 */
-static int 数图片(const cJSON *msg) {
+/* 一个内容数组里有几张图 */
+static int 数图片片段(const cJSON *parts) {
     int n = 0;
-    cJSON *c = cJSON_GetObjectItemCaseSensitive(msg, "content");
-    if (!cJSON_IsArray(c)) return 0;
+    if (!cJSON_IsArray(parts)) return 0;
     cJSON *part = NULL;
-    cJSON_ArrayForEach(part, c) {
+    cJSON_ArrayForEach(part, (cJSON *)parts) {
         cJSON *type = cJSON_GetObjectItemCaseSensitive(part, "type");
         if (cJSON_IsString(type) && !strcmp(type->valuestring, "image_url")) n++;
     }
     return n;
 }
 
-/* 造一条消息的副本，把「该丢」张数以内最早的图片换成文字占位；其余字段借引用，base64 不拷贝。 */
-static cJSON *请求消息去旧图(cJSON *msg, int *该丢) {
+/* 一条消息里有几张图 */
+static int 数图片(const cJSON *msg) {
+    return 数图片片段(cJSON_GetObjectItemCaseSensitive(msg, "content"));
+}
+
+/* 一条消息里图片 base64 的总字节数（只算 url 字符串长度） */
+static size_t 图片字节(const cJSON *msg) {
+    cJSON *c = cJSON_GetObjectItemCaseSensitive(msg, "content");
+    if (!cJSON_IsArray(c)) return 0;
+    size_t n = 0;
+    cJSON *part = NULL;
+    cJSON_ArrayForEach(part, c) {
+        cJSON *type = cJSON_GetObjectItemCaseSensitive(part, "type");
+        if (!cJSON_IsString(type) || strcmp(type->valuestring, "image_url")) continue;
+        cJSON *iu = cJSON_GetObjectItemCaseSensitive(part, "image_url");
+        cJSON *u = iu ? cJSON_GetObjectItemCaseSensitive(iu, "url") : NULL;
+        if (cJSON_IsString(u) && u->valuestring) n += strlen(u->valuestring);
+    }
+    return n;
+}
+
+/* 给每条消息标一个「该丢图」：从尾部往前数 role==assistant，数到第 保留轮数 个之后（更早）
+ * 的消息里的图一律换占位。没有 assistant 的消息（首轮刚发的图）永远算最近。 */
+static int *算该丢图(cJSON *messages, int 保留轮数) {
+    int n = cJSON_GetArraySize(messages);
+    if (n <= 0) return NULL;
+    int *丢 = calloc((size_t)n, sizeof(int));
+    if (!丢) return NULL;
+    if (保留轮数 < 1) 保留轮数 = 1;
+    int 见过 = 0;
+    for (int i = n - 1; i >= 0; i--) {
+        cJSON *m = cJSON_GetArrayItem(messages, i);
+        cJSON *role = m ? cJSON_GetObjectItemCaseSensitive(m, "role") : NULL;
+        if (cJSON_IsString(role) && role->valuestring && !strcmp(role->valuestring, "assistant")) 见过++;
+        丢[i] = (见过 >= 保留轮数) ? 1 : 0;
+    }
+    return 丢;
+}
+
+/* 体积闸：不看估算，光数 base64 字节。从最旧的图开始整条丢，直到降到 上限 以内。
+ * 整条丢到连最新那条都不剩时置 *新图也丢 = 1，调用方据此发通知。 */
+static void 体积闸(cJSON *messages, int *丢, size_t 上限, int *新图也丢) {
+    if (!messages || !丢 || 上限 == 0) return;
+    int n = cJSON_GetArraySize(messages);
+    size_t 总 = 0;
+    for (int i = 0; i < n; i++)
+        if (!丢[i]) 总 += 图片字节(cJSON_GetArrayItem(messages, i));
+    for (int i = 0; i < n && 总 > 上限; i++) {
+        if (丢[i]) continue;
+        size_t b = 图片字节(cJSON_GetArrayItem(messages, i));
+        if (!b) continue;
+        丢[i] = 1;
+        总 -= b;
+    }
+    if (新图也丢) {
+        int 最末 = -1;
+        for (int i = n - 1; i >= 0; i--)
+            if (图片字节(cJSON_GetArrayItem(messages, i)) > 0) { 最末 = i; break; }
+        *新图也丢 = 最末 >= 0 ? 丢[最末] : 0;
+    }
+}
+
+/* 造一条消息的副本，把所有图片换成带路径的文字占位；其余字段借引用，base64 不拷贝。
+ * 附图时紧跟 image part 插了「（图：<路径>）」，这里取过来塞进占位，模型还能自己重看。 */
+static cJSON *请求消息去旧图(cJSON *msg) {
     cJSON *copy = cJSON_CreateObject();
     if (!copy) return NULL;
     cJSON *f = NULL;
@@ -2571,16 +2640,38 @@ static cJSON *请求消息去旧图(cJSON *msg, int *该丢) {
             if (!parts || !cJSON_AddItemToObject(copy, "content", parts)) {
                 cJSON_Delete(parts); cJSON_Delete(copy); return NULL;
             }
+            int 跳过路径 = 0;
             cJSON *part = NULL;
             cJSON_ArrayForEach(part, f) {
                 cJSON *type = cJSON_GetObjectItemCaseSensitive(part, "type");
                 int 是图 = cJSON_IsString(type) && !strcmp(type->valuestring, "image_url");
-                if (是图 && *该丢 > 0) {
-                    (*该丢)--;
+                if (跳过路径) {
+                    cJSON *t = cJSON_GetObjectItemCaseSensitive(part, "text");
+                    跳过路径 = 0;
+                    if (cJSON_IsString(type) && !strcmp(type->valuestring, "text") &&
+                        cJSON_IsString(t) && t->valuestring && str_starts(t->valuestring, "（图："))
+                        continue;      /* 路径已经印进占位里了，这一条不用再发 */
+                }
+                if (是图) {
+                    char 占位[1200];
+                    const char *路径 = NULL;
+                    cJSON *nx = part->next;
+                    cJSON *nt = nx ? cJSON_GetObjectItemCaseSensitive(nx, "type") : NULL;
+                    cJSON *ntext = nx ? cJSON_GetObjectItemCaseSensitive(nx, "text") : NULL;
+                    if (cJSON_IsString(nt) && !strcmp(nt->valuestring, "text") &&
+                        cJSON_IsString(ntext) && ntext->valuestring &&
+                        str_starts(ntext->valuestring, "（图：")) {
+                        路径 = ntext->valuestring;
+                        跳过路径 = 1;
+                    }
+                    if (路径)
+                        snprintf(占位, sizeof(占位), "［旧图已省略%s—— 要看用「看图」工具重开］", 路径);
+                    else
+                        snprintf(占位, sizeof(占位),
+                                 "［旧图已省略，需要时用「看图」工具重看原图］");
                     cJSON *ph = cJSON_CreateObject();
                     if (!ph || !cJSON_AddStringToObject(ph, "type", "text") ||
-                        !cJSON_AddStringToObject(ph, "text",
-                            "［旧图已省略，需要时用「看图」工具重看原图］") ||
+                        !cJSON_AddStringToObject(ph, "text", 占位) ||
                         !cJSON_AddItemToArray(parts, ph)) {
                         cJSON_Delete(ph); cJSON_Delete(copy); return NULL;
                     }
@@ -2671,8 +2762,8 @@ int session_attach_image(Session *s, const char *path, char *err, size_t errlen)
         if (err) snprintf(err, errlen, "配置里 VISION 是 off，改回 on 才能发图片");
         return -1;
     }
-    if (s->待发图片 && cJSON_GetArraySize(s->待发图片) >= 10) {
-        if (err) snprintf(err, errlen, "一条消息最多带 10 张图片");
+    if (s->待发图片 && 数图片片段(s->待发图片) >= 请求图片上限) {
+        if (err) snprintf(err, errlen, "一条消息最多带 %d 张图片", 请求图片上限);
         return -1;
     }
     size_t len = 0;
@@ -2717,7 +2808,17 @@ int session_attach_image(Session *s, const char *path, char *err, size_t errlen)
         if (err) snprintf(err, errlen, "内存不足");
         return -1;
     }
-    if (!cJSON_AddItemToArray(s->待发图片, part)) {
+    /* 图后面紧跟一条路径文字：以后真图被换成占位时，模型还能知道原图在哪。
+     * 拼请求时 请求消息去旧图() 会把这两条并成一条占位文字。 */
+    char 标签文字[1200];
+    snprintf(标签文字, sizeof(标签文字), "（图：%s）", path);
+    cJSON *标签 = cJSON_CreateObject();
+    int 标好 = 标签 && cJSON_AddStringToObject(标签, "type", "text") &&
+               cJSON_AddStringToObject(标签, "text", 标签文字) &&
+               cJSON_AddItemToArray(s->待发图片, part) &&
+               cJSON_AddItemToArray(s->待发图片, 标签);
+    if (!标好) {
+        if (标签) cJSON_Delete(标签);
         cJSON_Delete(part);
         if (err) snprintf(err, errlen, "内存不足");
         return -1;
@@ -2837,15 +2938,26 @@ int session_send(Session *s, const char *input) {
         if (!ready) cJSON_Delete(sys);
         free(sysprompt);
 
-        /* 历史里只把最近 10 张图发给模型，更早的在副本里换成占位文字（会话文件不动） */
-        int 总图 = 0;
+        /* 只有最近 IMAGE_KEEP_TURNS 轮里的图真发给模型，更早的换占位文字（会话文件不动）；
+         * 再按 base64 总字节数压一道，超过 IMAGE_BODY_MAX 就连新一点的图也丢。 */
+        int 保留轮数 = s->cfg->image_keep_turns > 0 ? s->cfg->image_keep_turns : 图片保留轮数_默认;
+        size_t 上限 = s->cfg->image_body_max > 0
+                          ? (size_t)s->cfg->image_body_max * 1024
+                          : 图片体积上限_默认;
+        int *该丢 = 算该丢图(s->messages, 保留轮数);
+        int 新图也丢 = 0;
+        体积闸(s->messages, 该丢, 上限, &新图也丢);
+        if (新图也丢) {
+            通知(s, "系统", "图片太大，连最近发的图都发不出去，已全部省略；要看就让我重开原图");
+        }
+        int mi = 0;
         cJSON *mm = NULL;
-        cJSON_ArrayForEach(mm, s->messages) 总图 += 数图片(mm);
-        int 该丢 = 总图 > 请求图片上限 ? 总图 - 请求图片上限 : 0;
         cJSON_ArrayForEach(mm, s->messages) {
+            int 丢 = 该丢 && 该丢[mi];
+            mi++;
             if (!ready) break;
-            if (该丢 > 0 && 数图片(mm) > 0) {
-                cJSON *copy = 请求消息去旧图(mm, &该丢);
+            if (丢 && 数图片(mm) > 0) {
+                cJSON *copy = 请求消息去旧图(mm);
                 if (!copy) { ready = 0; break; }
                 ready = cJSON_AddItemToArray(req, copy);
                 if (!ready) cJSON_Delete(copy);
@@ -2853,6 +2965,7 @@ int session_send(Session *s, const char *input) {
                 ready = cJSON_AddItemReferenceToArray(req, mm);
             }
         }
+        free(该丢);
         if (!ready) {
             cJSON_Delete(req);
             通知(s, "系统", "无法构造完整请求，已停止发送");

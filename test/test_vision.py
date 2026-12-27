@@ -71,14 +71,16 @@ int main(int argc, char **argv) {{
     assert(s);
     char err[256];
     assert(session_attach_image(s, argv[2], err, sizeof err) == 0);
-    assert(cJSON_GetArraySize(s->待发图片) == 1);
+    assert(cJSON_GetArraySize(s->待发图片) == 2);   /* 图片 + 紧跟的路径文字 */
     assert(session_send(s, "这张图里是什么") == 0);
     assert(s->待发图片 == NULL);
     /* History keeps text and the image part; reload reproduces it. */
     cJSON *last = cJSON_GetArrayItem(s->messages, cJSON_GetArraySize(s->messages) - 2);
     cJSON *content = cJSON_GetObjectItem(last, "content");
-    assert(cJSON_IsArray(content) && cJSON_GetArraySize(content) == 2);
+    assert(cJSON_IsArray(content) && cJSON_GetArraySize(content) == 3);
     assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(content, 0), "type")), "text"));
+    assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(content, 1), "type")), "image_url"));
+    assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(content, 2), "type")), "text"));
     char *shown = message_text(last);
     assert(strstr(shown, "这张图里是什么"));
     free(shown);

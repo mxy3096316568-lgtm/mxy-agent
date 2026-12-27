@@ -38,6 +38,13 @@ static int 每条估算(cJSON *m) {
         cJSON_ArrayForEach(seg, c) {
             cJSON *t = cJSON_GetObjectItem(seg, "text");
             if (cJSON_IsString(t) && t->valuestring) n += (int)strlen(t->valuestring) / 3;
+            /* 图片是 base64 内联的，不数进去就低估几万 token，压缩永远不触发 */
+            cJSON *typ = cJSON_GetObjectItem(seg, "type");
+            if (cJSON_IsString(typ) && typ->valuestring && !strcmp(typ->valuestring, "image_url")) {
+                cJSON *iu = cJSON_GetObjectItem(seg, "image_url");
+                cJSON *u = iu ? cJSON_GetObjectItem(iu, "url") : NULL;
+                if (cJSON_IsString(u) && u->valuestring) n += (int)strlen(u->valuestring) / 40;
+            }
         }
     }
 

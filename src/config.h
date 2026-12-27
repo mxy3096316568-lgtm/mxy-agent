@@ -32,6 +32,8 @@ typedef struct {
     int  handoff_every;        /* 每几轮更新交接 */
     int  handoff_max_bytes;    /* 交接文档注入上限，超了截断；默认 12000 */
     int  vision;               /* 允许把本地图片随消息发送（多模态） */
+    int  image_keep_turns;     /* 只有最近几轮消息里的图真发给模型，默认 2 */
+    int  image_body_max;       /* 图片 base64 总量上限（KB），默认 6144 = 6MB */
     int  auto_title;           /* 1 = 自动给会话起标题 */
     int  context_budget;       /* 每轮输入 token 预算；0 = 用 CONTEXT_K */
     int  spill_chars;          /* 工具输出超过多少字符就落盘，0 = 不落盘 */

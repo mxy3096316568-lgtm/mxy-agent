@@ -53,6 +53,8 @@ void config_init(Config *c) {
     c->handoff_every = 0;   /* 默认关闭自动交接：每 N 轮会多调一次模型；/handoff 可手动更新 */
     c->handoff_max_bytes = 12000;  /* 交接注入上限；8.4.27 及以前是硬编码 6000，太容易切掉硬规则 */
     c->vision = 1;
+    c->image_keep_turns = 2;
+    c->image_body_max = 6144;   /* KB */
     c->auto_title = 0;   /* 默认用首条消息作标题，避免额外付费请求。 */
     c->context_budget = 200000;   /* 小于常用上下文就会每轮清理，缓存崩 */
     c->spill_chars = 8000;
@@ -249,6 +251,8 @@ static int apply_kv(Config *c, const char *key, const char *val) {
     if (!strcmp(key, "REPLY_SPILL_CHARS")) return parse_int(val, 0, 1000000, &c->reply_spill_chars);
     if (!strcmp(key, "ARGS_SPILL_CHARS")) return parse_int(val, 0, 1000000, &c->args_spill_chars);
     if (!strcmp(key, "KEEP_TURNS")) return parse_int(val, 2, 100, &c->keep_turns);
+    if (!strcmp(key, "IMAGE_KEEP_TURNS")) return parse_int(val, 1, 20, &c->image_keep_turns);
+    if (!strcmp(key, "IMAGE_BODY_MAX")) return parse_int(val, 256, 51200, &c->image_body_max);
     if (!strcmp(key, "CLEAN_KEEP_TOOLS")) return parse_int(val, 1, 500, &c->clean_keep_tools);
     if (!strcmp(key, "CLEAN_MAX_CHARS")) return parse_int(val, 100, 100000, &c->clean_max_chars);
     if (!strcmp(key, "CLEAN_INTERVAL")) return parse_int(val, 1, 100, &c->clean_interval);
