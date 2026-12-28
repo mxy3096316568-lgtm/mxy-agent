@@ -29,6 +29,8 @@
 /new|开一个新会话|内置|new
 /history|列出所有历史会话|内置|history
 /open|打开第N个历史会话|内置|open
+/del|删掉第N个历史会话|内置|delete
+/retry|重发上一条消息|内置|retry
 /quit|退出程序|内置|quit
 /handoff|更新交接文档|内置|handoff
 /project|设置当前工程|内置|project

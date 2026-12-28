@@ -1,8 +1,6 @@
 /*
  * memory.h —— 会话与交接文档
  *
- * 对应项目表 5.8。
- *
  * 会话存成 JSON，一个会话一个文件，放在 工作区/.会话/ 里。
  * 交接文档在 工作区/05-交接/AGENTS.md。
  */
@@ -47,6 +45,9 @@ cJSON *memory_load_session(const Config *cfg, const char *sid);
 
 /* 列出会话，返回数组（新的在前），每项 {sid,title,time,count} */
 cJSON *memory_list_sessions(const Config *cfg);
+
+/* 删掉一个会话文件（含 .lock / .bak-折）。返回 0 成功 */
+int memory_delete_session(const Config *cfg, const char *sid);
 
 /* 取第一条用户消息当标题（新分配） */
 char *memory_guess_title(cJSON *messages);

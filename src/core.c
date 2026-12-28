@@ -1,7 +1,11 @@
 /*
  * core.c —— 主循环实现
- *
- * 对应项目表 5.3。
+ * 本文件主要函数：
+ *   session_send      一次对话的主流程（拼请求 → 调模型 → 执行工具 → 收尾）
+ *   execute_tool      执行单个工具
+ *   防注入闸          硬拒：凭据区 / 危险命令 / 改脑子要用户点名
+ *   build_system_prompt 拼系统提示词
+ *   hooks_run         生命周期钩子
  */
 
 #ifndef _GNU_SOURCE
@@ -47,6 +51,12 @@ static cJSON *新历史消息(const char *role) {
     cJSON_AddStringToObject(msg, "role", role);
     cJSON_AddNumberToObject(msg, MXY_MESSAGE_TIMESTAMP, time_now_epoch());
     return msg;
+}
+
+/* HOME 环境变量；没设或为空就返回 NULL（调用方一律要判空） */
+static const char *家目录(void) {
+    const char *h = getenv("HOME");
+    return (h && *h) ? h : NULL;
 }
 
 /* ============================================================
@@ -187,8 +197,8 @@ static const char *g_本轮输入 = NULL;   /* turn_start 时当前用户消息�
 static void 钩子日志(const char *fmt, ...) {
     const char *on = getenv("MXY_DEBUG");
     if (!on || strcmp(on, "1") != 0) return;
-    const char *h = getenv("HOME");
-    if (!h || !*h) return;
+    const char *h = 家目录();
+    if (!h) return;
 
     char dir[MAX_PATH_LEN], path[MAX_PATH_LEN * 2];
     snprintf(dir, sizeof(dir), "%s/.mxy", h);
@@ -252,8 +262,8 @@ void hooks_path(const Config *cfg, char *out, size_t n, const char *事件) {
         free(目录);
         return;
     }
-    const char *h = getenv("HOME");
-    if (!h || !*h) return;
+    const char *h = 家目录();
+    if (!h) return;
     snprintf(out, n, "%s/.termux/hooks/%s.sh", h, 事件);
 }
 
@@ -269,8 +279,8 @@ static void 写用量日志(const Session *s, const LLMResult *r) {
     if (!s || !s->cfg || !r) return;
     if (!r->input_tokens_known && !r->output_tokens_known) return;
 
-    const char *h = getenv("HOME");
-    if (!h || !*h) return;
+    const char *h = 家目录();
+    if (!h) return;
 
     char dir[MAX_PATH_LEN], path[MAX_PATH_LEN * 2], old[MAX_PATH_LEN * 2 + 4];
     snprintf(dir, sizeof(dir), "%s/.mxy", h);
@@ -369,8 +379,8 @@ static unsigned long long 前缀哈希(cJSON *arr, int *消息数) {
 
 static void 写压缩观测(Session *s) {
     if (!s) return;
-    const char *hm = getenv("HOME");
-    if (!hm || !*hm) return;
+    const char *hm = 家目录();
+    if (!hm) return;
 
     char dir[MAX_PATH_LEN], path[MAX_PATH_LEN * 2], old[MAX_PATH_LEN * 2 + 4];
     snprintf(dir, sizeof(dir), "%s/.mxy", hm);
@@ -432,8 +442,8 @@ static void 写压缩观测(Session *s) {
 
 /* 写 ~/.mxy/state：外部脚本据此判断忙闲，别撞车 */
 void hooks_state(const Session *s, int busy) {
-    const char *h = getenv("HOME");
-    if (!h || !*h) return;
+    const char *h = 家目录();
+    if (!h) return;
     char dir[MAX_PATH_LEN], path[MAX_PATH_LEN * 2], tmp[MAX_PATH_LEN * 2 + 8];
     snprintf(dir, sizeof(dir), "%s/.mxy", h);
     mkdir_p(dir);
@@ -476,8 +486,8 @@ static void 处理钩子退出(const 钩子运行 *r, int st) {
         if (env && *env) snprintf(文, sizeof(文), "%s", env);
 
         /* 钩子可以把想说的话写进 ~/.mxy/retry.txt，优先于环境变量。 */
-        const char *h = getenv("HOME");
-        if (h && *h) {
+        const char *h = 家目录();
+        if (h) {
             char path[MAX_PATH_LEN * 2];
             snprintf(path, sizeof(path), "%s/.mxy/retry.txt", h);
             char *内容 = read_file_limited(path, 4095, NULL, NULL);
@@ -617,8 +627,8 @@ void hooks_run(const char *事件, const Session *s,
         setenv("MXY_CTX_PCT", pct, 1);
     }
 
-    const char *家庭 = getenv("HOME");
-    if (家庭 && *家庭) {
+    const char *家庭 = 家目录();
+    if (家庭) {
         char 目录[MAX_PATH_LEN], 文件[MAX_PATH_LEN * 2];
         snprintf(目录, sizeof(目录), "%s/.mxy", 家庭);
         mkdir_p(目录);
@@ -850,7 +860,7 @@ int session_load(Session *s, const char *sid) {
 }
 
 /* ============================================================
- * 系统提示词（项目表 5.3 的顺序）
+ * 系统提示词
  * ============================================================ */
 
 char *build_system_prompt(Config *cfg, Session *s) {
@@ -922,7 +932,7 @@ char *build_system_prompt(Config *cfg, Session *s) {
 }
 
 /* ============================================================
- * 工具确认（项目表 11.1）
+ * 工具确认
  * ============================================================ */
 
 /* ============================================================
@@ -933,8 +943,8 @@ char *build_system_prompt(Config *cfg, Session *s) {
  * ============================================================ */
 
 static void 写审计日志(const char *name, const char *详情, const char *结果) {
-    const char *h = getenv("HOME");
-    if (!h || !*h) return;
+    const char *h = 家目录();
+    if (!h) return;
     char dir[MAX_PATH_LEN], path[MAX_PATH_LEN * 2];
     snprintf(dir, sizeof(dir), "%s/.mxy", h);
     mkdir_p(dir);
@@ -1010,6 +1020,48 @@ static int 额外危险命令(const char *cmd) {
     return 0;
 }
 
+/* 9.1.5：命令/代码里点到的那个文件名，用户本回合亲口说过就放行 */
+static int 口令点到了(const char *cmd, const char *口) {
+    if (!cmd || !口 || !*口) return 0;
+    static const char *前缀[] = {
+        "skills/", "配置/", ".termux/hooks", ".bashrc", ".bash_profile", "05-交接/", NULL
+    };
+    for (int i = 0; 前缀[i]; i++) {
+        const char *p = cmd;
+        while ((p = strstr(p, 前缀[i])) != NULL) {
+            const char *b = p + strlen(前缀[i]);
+            const char *e = b;
+            while (*e && !strchr(" \t\n;&|'\">)", *e)) e++;
+            size_t len = (size_t)(e - b);
+            if (len > 0 && len < 120) {
+                char name[128];
+                memcpy(name, b, len);
+                name[len] = '\0';
+                if (strstr(口, name)) return 1;
+            }
+            p = b;
+        }
+    }
+    return 0;
+}
+
+/* 9.1.5：Python 代码里出现写标志 + 点名目录 → 算写。只读 open(...,'r') 不算。 */
+static int Python写点名(const char *code) {
+    if (!code || !*code) return 0;
+    static const char *目录[] = {
+        "skills/", "配置/", ".termux/hooks", ".bashrc", ".bash_profile", "05-交接/", NULL
+    };
+    static const char *写标[] = {
+        "'w'", "\"w\"", "'a'", "\"a\"", "write", "shutil",
+        "subprocess", "os.system", "os.remove", "os.rename", "truncate", NULL
+    };
+    int 有目录 = 0;
+    for (int i = 0; 目录[i]; i++) if (strstr(code, 目录[i])) { 有目录 = 1; break; }
+    if (!有目录) return 0;
+    for (int i = 0; 写标[i]; i++) if (strstr(code, 写标[i])) return 1;
+    return 0;
+}
+
 /* 返回非 NULL = 硬拒，字符串就是给模型看的话 */
 static char *防注入闸(Session *s, const char *name, cJSON *args) {
     if (getenv("MXY_KERNEL_UNLOCK")) return NULL;
@@ -1022,12 +1074,18 @@ static char *防注入闸(Session *s, const char *name, cJSON *args) {
             return str_dup("防注入硬拒：这条命令碰了凭据区，内核不让跑。真要读，请用户自己动手。");
         if (config_is_dangerous(cfg, cmd) || 额外危险命令(cmd))
             return str_dup("防注入硬拒：命中危险动作清单（删盘/管道执行外部脚本一类），内核不让跑。");
+        /* 9.1.5：命令绕道写规则/技能/钩子，也算改脑子 */
+        if (点名路径写入(cmd) && !口令点到了(cmd, 最后用户输入(s)))
+            return str_dup("防注入硬拒：改规则/技能/钩子，要用户本回合亲口点到这个文件名。");
         return NULL;
     }
     if (!strcmp(name, "跑Python")) {
         const char *code = arg_str(args, "code", "");
         if (密钥路径(code))
             return str_dup("防注入硬拒：这段代码碰了凭据区，内核不让跑。");
+        /* 9.1.5：Python 里出现写标志 + 点名目录 → 拒（只读 open 不误伤） */
+        if (Python写点名(code) && !口令点到了(code, 最后用户输入(s)))
+            return str_dup("防注入硬拒：改规则/技能/钩子，要用户本回合亲口点到这个文件名。");
         return NULL;
     }
     if (!strcmp(name, "读文件") || !strcmp(name, "列目录") ||
@@ -1151,14 +1209,12 @@ const char *tool_confirm_kind(Session *s, const char *name, cJSON *args) {
  * 执行工具
  * ============================================================ */
 
-/* 「读文件」这一种的输出上限：落盘和截断都用它，别两处各写一个数 */
-#define 读文件输出上限 30000
-
+/* 9.1.6：MAX_TOOL_OUTPUT 就是最终值，读文件不再单独抬到 30000。
+   以前配了 MAX_TOOL_OUTPUT=8000 也不生效（读文件永远至少 30000），属于「配了不生效」。 */
 static char *截断输出(Config *cfg, const char *name, char *s) {
+    (void)name;
     int max = cfg->max_tool_output;
-    if (max <= 0) max = 30000;
-    /* 读文件拿到的就是用户要的原文，截太狠等于白读 */
-    if (name && !strcmp(name, "读文件") && max < 读文件输出上限) max = 读文件输出上限;
+    if (max <= 0) max = 15000;
     if ((int)strlen(s) <= max) return s;
 
     size_t cut = utf8_safe_len(s, (size_t)max);   /* 别把汉字切成两半 */
@@ -1275,7 +1331,7 @@ char *execute_tool(Session *s, const char *name, cJSON *args) {
             sb_append(&sb, "已取消折叠，历史全部恢复原样（下一轮前缀会变，命中率掉一次）");
         } else if (!strcmp(action, "compress")) {
             int keep = arg_int(args, "keep_recent", s->cfg->keep_turns);
-            const char *强调 = arg_str(args, "强调", "保留关键决定、文件路径、未完成事项");
+            const char *强调 = arg_str(args, "emphasis", "保留关键决定、文件路径、未完成事项");
             if (session_archive_with(s, 强调, keep)) {
                 sb_printf(&sb, "已压缩成摘要；原文已落盘，可用 action=decompress 或 search 找回");
             } else {
@@ -1428,7 +1484,7 @@ int session_compress_auto(Session *s) {
 
     /* 第二级：归档 */
     if (r >= s->cfg->archive_at) {
-        /* 同一批内容不反复压（项目表 3.3 第 5 条） */
+        /* 同一批内容不反复压 */
         if (cJSON_GetArraySize(s->messages) > s->上次归档消息数) {
             if (session_archive(s, NULL)) 做了 = 1;
         }
@@ -1636,7 +1692,7 @@ static int session_archive_with(Session *s, const char *强调, int keep) {
         成功 = 1;
         写压缩快照(s, to_archive);
 
-        /* 额外写一份到 05-交接/归档记录.md（项目表 3.3 第 7 条） */
+        /* 额外写一份到 05-交接/归档记录.md */
         char hdir[MAX_PATH_LEN];
         config_handoff_dir(s->cfg, hdir, sizeof(hdir));
         mkdir_p(hdir);
@@ -2118,10 +2174,8 @@ static int 预算tokens(const Config *c) {
  */
 static char *落盘大输出(Session *s, const char *name, char *result) {
     int 门槛 = s->cfg->spill_chars;
-    /* 读文件读的是用户要的原文，别动不动就折成头尾提示。
-     * 门槛跟 截断输出() 的 30000 对齐：以前这里 20000、那边 30000，
-     * 20000~30000 之间的结果先被落盘砍成头尾，那个 30000 永远走不到。 */
-    if (name && !strcmp(name, "读文件") && 门槛 < 读文件输出上限) 门槛 = 读文件输出上限;
+    /* 9.1.6：读文件不再单独抬门槛，SPILL_CHARS 说了算（跟 MAX_TOOL_OUTPUT 一样） */
+    (void)name;
     if (!result || !门槛 || (int)strlen(result) <= 门槛)
         return result;
 
@@ -2797,6 +2851,36 @@ char *message_text(const cJSON *message) {
     return sb_take(&sb);
 }
 
+char *session_take_last_user(Session *s) {
+    if (!s || !cJSON_IsArray(s->messages)) return NULL;
+    int n = cJSON_GetArraySize(s->messages);
+    int idx = -1;
+    for (int i = n - 1; i >= 0; i--) {
+        cJSON *m = cJSON_GetArrayItem(s->messages, i);
+        cJSON *r = cJSON_GetObjectItem(m, "role");
+        if (cJSON_IsString(r) && !strcmp(r->valuestring, "user")) { idx = i; break; }
+    }
+    if (idx < 0) return NULL;
+
+    char *text = message_text(cJSON_GetArrayItem(s->messages, idx));
+    if (!text) return NULL;
+    /* 当时附在前面的「[当前工程：…]」那行去掉，重发时内核会自己再加 */
+    if (str_starts(text, "[当前工程：")) {
+        char *nl = strchr(text, '\n');
+        if (nl) memmove(text, nl + 1, strlen(nl + 1) + 1);
+    }
+    {
+        char *t2 = str_trim_inplace(text);
+        if (t2 != text) memmove(text, t2, strlen(t2) + 1);
+    }
+
+    while (cJSON_GetArraySize(s->messages) > idx)
+        cJSON_DeleteItemFromArray(s->messages, idx);
+    if (s->折到 > idx) s->折到 = idx;
+    if (s->已用轮数 > 0) s->已用轮数--;
+    return text;
+}
+
 void session_clear_images(Session *s) {
     if (!s || !s->待发图片) return;
     cJSON_Delete(s->待发图片);
@@ -2885,14 +2969,8 @@ int session_attach_image(Session *s, const char *path, char *err, size_t errlen)
     return 0;
 }
 
-int session_send(Session *s, const char *input) {
-    if (!input || !*input) return -1;
-
-    /* 记录本轮真实错误原文，钩子和状态文件要用它，别只传"出错"两个字 */
-    char 最近错误[512];
-    最近错误[0] = '\0';
-    int  最近curl码 = 0, 最近http码 = 0;
-
+/* 开场准备：钩子 / 修历史 / 重读配置 / 注入交接文档 / 加用户消息 / 存盘；返回 <0 表示中止本轮 */
+static int 开场准备(Session *s, const char *input) {
     /* 生命周期钩子 + 状态文件：外部脚本据此知道 AI 开始干活了 */
     g_本轮输入 = input;
     hooks_state(s, 1);
@@ -2966,6 +3044,277 @@ int session_send(Session *s, const char *input) {
     sb_free(&ub);
     s->已用轮数++;
     if (存盘(s)) return -1;       /* 保存成功后才发送付费请求。 */
+    return 0;
+}
+
+/* 9.1.9：连续只读护栏 —— 只读不改就一路读下去（实测最长 80 轮） */
+#define 只读报警 12
+#define 只读中止 20
+
+/* 命令里有没有“动笔”：重定向写文件、就地改、搬移删除都要认出来。
+   >/dev/null 和 2>&1 这种只是接管道，不算。 */
+static int 命令有写动作(const char *cmd) {
+    if (!cmd || !*cmd) return 0;
+    static const char *写[] = {
+        "sed -i", "perl -i", "tee ", "mv ", "cp ", "rm ", "mkdir ", "touch ",
+        "chmod ", "chown ", "truncate ", "dd ", "patch ", "pkg install",
+        "pip install", "apt install", "ln -s", ">>", NULL
+    };
+    for (int i = 0; 写[i]; i++)
+        if (strstr(cmd, 写[i])) return 1;
+    for (const char *p = cmd; (p = strchr(p, '>')) != NULL; p++) {
+        const char *q = p + 1;
+        while (*q == '>') q++;
+        if (*q == '&') continue;                       /* 2>&1 / >&2：fd 复用 */
+        while (*q == ' ' || *q == '\t') q++;
+        if (*q == '\0' || *q == '\n') continue;
+        if (!strncmp(q, "/dev/null", 9)) continue;     /* 丢弃输出 */
+        return 1;
+    }
+    return 0;
+}
+
+/* Python 里有没有真的写文件。open() 要带写模式才算，只读 open() 不算。 */
+static int 代码有写动作(const char *code) {
+    if (!code || !*code) return 0;
+    static const char *写[] = {
+        "write_text", "write_bytes", ".write(", "shutil.", "os.remove",
+        "os.rename", "os.makedirs", "os.unlink", "os.rmdir", "os.replace",
+        "os.truncate", "f.write", "dump(", NULL
+    };
+    for (int i = 0; 写[i]; i++)
+        if (strstr(code, 写[i])) return 1;
+    const char *o = code;
+    while ((o = strstr(o, "open(")) != NULL) {
+        const char *e = strchr(o, ')');
+        const char *止 = e ? e : o + strlen(o);
+        for (const char *p = o; p < 止; p++)
+            if ((*p == '\'' || *p == '"') &&
+                (p[1] == 'w' || p[1] == 'a' || p[1] == 'x')) return 1;
+        o += 5;
+    }
+    return 0;
+}
+
+/* 这一批里有没有“动笔”：写文件/改文件/管理技能/管理工具包/自动化(非 list)，
+   以及 执行命令、跑Python 里真的写了东西的情况（那两种最常被用来改代码）。 */
+static int 是写类工具(const char *name, cJSON *args) {
+    if (!name) return 0;
+    if (!strcmp(name, "写文件") || !strcmp(name, "改文件")) return 1;
+    if (!strcmp(name, "管理技能") || !strcmp(name, "管理工具包") || !strcmp(name, "自动化")) {
+        const char *a = arg_str(args, "action", "");
+        return strcmp(a, "list") != 0;
+    }
+    if (!strcmp(name, "执行命令")) return 命令有写动作(arg_str(args, "command", ""));
+    if (!strcmp(name, "跑Python")) return 代码有写动作(arg_str(args, "code", ""));
+    return 0;
+}
+
+/* 逐条执行本轮模型返回的工具调用；返回 1 = 出错（本轮要中止），0 = 正常 */
+static int 执行一批工具(Session *s, LLMResult *r, char *上次签名, size_t 签名长,
+                        int *重复次数, int *连续只读) {
+    int 出错 = 0;
+    int 本批有写 = 0;
+
+    /* 逐个执行 */
+    for (int i = 0; i < r->call_count; i++) {
+        if (g_llm_tick) g_llm_tick();
+        if (是写类工具(r->calls[i].name, r->calls[i].args)) 本批有写 = 1;
+        if (g_llm_abort) {
+            for (int k = i; k < r->call_count; k++) {
+                cJSON *tm = 新历史消息("tool");
+                cJSON_AddStringToObject(tm, "tool_call_id", r->calls[k].id);
+                cJSON_AddStringToObject(tm, "content", "已中断，此调用未执行");
+                cJSON_AddItemToArray(s->messages, tm);
+            }
+            出错 = 1;
+            break;
+        }
+        /*
+         * 8.4.44：工具名不在本次表里（模型幻觉/旧缓存表）。
+         * 只跳过这一条，给个说明性结果，同批其它调用照常执行。
+         */
+        if (r->calls[i].invalid) {
+            cJSON *tm = 新历史消息("tool");
+            cJSON_AddStringToObject(tm, "tool_call_id",
+                                    r->calls[i].id ? r->calls[i].id : "call_0");
+            char 说明[512];
+            snprintf(说明, sizeof(说明),
+                     "这个工具名（%.80s）不在本次可用的工具表里，该调用被跳过；"
+                     "同批其它调用已照常执行。请从可用工具里选一个，不要编造工具名。",
+                     r->calls[i].name ? r->calls[i].name : "");
+            cJSON_AddStringToObject(tm, "content", 说明);
+            cJSON_AddItemToArray(s->messages, tm);
+            char 提示[256];
+            snprintf(提示, sizeof(提示), "工具「%.80s」不存在，已跳过该调用",
+                     r->calls[i].name ? r->calls[i].name : "");
+            通知(s, "系统", 提示);
+            continue;
+        }
+
+        const char *name = r->calls[i].name;
+        /*
+         * 8.4.40 兜底：上一轮参数被落盘成 {"_原文":…,"_开头":…,"_省略":…}，
+         * 模型会把占位形状当真实参数照抄，这里读回原文再校验。
+         */
+        还原占位(s, &r->calls[i]);
+        const char *argstr = r->calls[i].arguments.data ? r->calls[i].arguments.data : "{}";
+
+        if (!tool_validate(name, r->calls[i].args)) {
+            cJSON *tm = 新历史消息("tool");
+            cJSON_AddStringToObject(tm, "tool_call_id",
+                                    r->calls[i].id ? r->calls[i].id : "call_0");
+            {
+                const char *占 = 像占位参数(argstr) ? "1" : "0";
+                char 说明[512];
+                if (!strcmp(占, "1"))
+                    snprintf(说明, sizeof(说明),
+                             "参数无效，已跳过该调用。你这次发的参数是超长参数的占位"
+                             "（{\"_落盘省略\":…}），不是真的参数。请重新完整发送一次参数，"
+                             "不要照抄占位，也不要用「读文件」去读它——直接重发即可。");
+                else
+                    snprintf(说明, sizeof(说明),
+                             "参数无效，已跳过该调用（工具「%.80s」的必填字段或类型不符合要求）。"
+                             "请核对后重新发送。", name);
+                cJSON_AddStringToObject(tm, "content", 说明);
+            }
+            cJSON_AddItemToArray(s->messages, tm);
+            char 提示[256];
+            snprintf(提示, sizeof(提示), "工具「%.80s」参数无效，已跳过该调用", name);
+            通知(s, "系统", 提示);
+            continue;
+        }
+
+        /* 防死循环：同样参数连续 3 次就中止 */
+        char 签名[1024];
+        snprintf(签名, sizeof(签名), "%s|%s", name, argstr);
+        if (!strcmp(签名, 上次签名)) {
+            (*重复次数)++;
+            if (*重复次数 >= 3) {
+                通知(s, "系统", "检测到同一个工具反复用相同参数调用，已中止。换个思路试试。");
+                /*
+                 * 关键：这条 assistant 消息里可能有多个 tool_calls，
+                 * 如果直接跳出，后面的调用就没有对应的 tool 结果，
+                 * 历史就坏了 —— 服务端会一直回 400（interrupts a tool batch）。
+                 * 所以剩下的调用一律补一条“未执行”的结果。
+                 */
+                for (int k = i; k < r->call_count; k++) {
+                    cJSON *tm = 新历史消息("tool");
+                    cJSON_AddStringToObject(tm, "tool_call_id",
+                                            r->calls[k].id ? r->calls[k].id : "call_0");
+                    cJSON_AddStringToObject(tm, "content", "（因防重复中止，此调用未执行）");
+                    cJSON_AddItemToArray(s->messages, tm);
+                }
+                存盘(s);
+                llm_result_free(r);
+                return 1;
+            }
+        } else {
+            snprintf(上次签名, 签名长, "%s", 签名);
+            *重复次数 = 0;
+        }
+
+        /* 摘要给界面看 */
+        if (s->cb.on_tool) {
+            char 摘要[256] = {0};
+            cJSON *args = r->calls[i].args;
+            if (args) {
+                const char *v = arg_str(args, "path", NULL);
+                if (!v) v = arg_str(args, "command", NULL);
+                if (!v) v = arg_str(args, "url", NULL);
+                if (!v) v = arg_str(args, "名字", NULL);
+                if (v) snprintf(摘要, sizeof(摘要), "%s", v);
+            }
+            s->cb.on_tool(name, 摘要, s->cb.ud);
+        }
+
+        /* 工具前后钩子：审计 / 限流 / 记录用 */
+        {
+            char *参 = r->calls[i].args ? cJSON_PrintUnformatted(r->calls[i].args) : NULL;
+            hooks_run("tool_before", s, NULL, NULL, name, 参);
+            cJSON_free(参);
+        }
+
+        char *result = execute_tool(s, name, r->calls[i].args);
+        if (g_llm_abort) 出错 = 1;
+        hooks_run("tool_after", s, NULL, NULL, name, NULL);
+
+        /* 数据视图拿完整原文；模型只拿按 MAX_TOOL_OUTPUT 截过的版本 */
+        if (result && s->cb.on_tool_result)
+            s->cb.on_tool_result(name, result, s->cb.ud);
+        if (result) result = 落盘大输出(s, name, result);
+        if (result) result = 截断输出(s->cfg, name, result);
+
+        /* 加 tool 消息 */
+        cJSON *tm = 新历史消息("tool");
+        cJSON_AddStringToObject(tm, "tool_call_id",
+                                r->calls[i].id ? r->calls[i].id : "call_0");
+        cJSON_AddStringToObject(tm, "content", result ? result : "（无结果）");
+        cJSON_AddItemToArray(s->messages, tm);
+
+        free(result);
+    }
+
+    挂工具图片(s);
+
+    /* 9.1.9：这一批全是只读 → 连续只读 +1；动了笔就清零 */
+    if (连续只读) {
+        if (本批有写) *连续只读 = 0;
+        else (*连续只读)++;
+    }
+
+    /* 整批结果齐了再落盘：文件里永远不会有“半批” */
+    if (存盘(s)) 出错 = 1;
+    llm_result_free(r);
+    return 出错;
+}
+
+/* 回合结束钩子：通知脚本挂这里，不再依赖 AI 记不记得去跑。取最后一条助手正文作为 MXY_REPLY。 */
+static void 回合结束钩子(Session *s, int 出错, const char *最近错误, int 最近curl码, int 最近http码) {
+        char *末次回复 = NULL;
+        for (int i = cJSON_GetArraySize(s->messages) - 1; i >= 0; i--) {
+            cJSON *m = cJSON_GetArrayItem(s->messages, i);
+            cJSON *r2 = cJSON_GetObjectItem(m, "role");
+            if (!cJSON_IsString(r2) || strcmp(r2->valuestring, "assistant")) continue;
+            cJSON *c2 = cJSON_GetObjectItem(m, "content");
+            if (cJSON_IsString(c2) && c2->valuestring && *c2->valuestring) {
+                末次回复 = c2->valuestring;
+                break;
+            }
+        }
+        if (出错) {
+            const char *原因;
+            if (g_llm_abort) 原因 = "已中断";
+            else if (最近错误[0]) 原因 = 最近错误;
+            else 原因 = "(内核未提供原因)";
+
+            const char *种类 = 错误种类(最近错误, 最近curl码, 最近http码, g_llm_abort);
+            /* 结构化字段：钩子直接判断，不用解析中文 */
+            setenv("MXY_ERROR_KIND", 种类, 1);
+            char 码[16];
+            snprintf(码, sizeof(码), "%d", 最近curl码);
+            setenv("MXY_CURL_CODE", 最近curl码 ? 码 : "", 1);
+            snprintf(码, sizeof(码), "%d", 最近http码);
+            setenv("MXY_HTTP_CODE", 最近http码 ? 码 : "", 1);
+
+            hooks_run("turn_error", s, NULL, 原因, NULL, NULL);
+
+            unsetenv("MXY_ERROR_KIND");
+            unsetenv("MXY_CURL_CODE");
+            unsetenv("MXY_HTTP_CODE");
+        }
+        else       hooks_run("turn_end", s, 末次回复, NULL, NULL, NULL);
+}
+
+int session_send(Session *s, const char *input) {
+    if (!input || !*input) return -1;
+
+    /* 记录本轮真实错误原文，钩子和状态文件要用它，别只传"出错"两个字 */
+    char 最近错误[512];
+    最近错误[0] = '\0';
+    int  最近curl码 = 0, 最近http码 = 0;
+
+    if (开场准备(s, input) < 0) return -1;
 
     if (!strcmp(s->title, "（新会话）")) {
         char *t = memory_guess_title(s->messages);
@@ -2979,11 +3328,16 @@ int session_send(Session *s, const char *input) {
     int 重复次数 = 0;
     int 完成 = 0;
     int 出错 = 0;
+    int 连续只读 = 0;         /* 9.1.9：连续只读不改的轮数（护栏） */
+    int 补一轮 = 0;           /* 9.1.9：轮数用完但还有插话没回 → 多给 1 轮 */
 
-    for (int turn = 0; turn < s->cfg->max_turns && !完成 && !出错; turn++) {
+    for (int turn = 0; turn < s->cfg->max_turns + 补一轮 && !完成 && !出错; turn++) {
         /* 上一轮工具跑完/回复结束时排进来的插话，合并成一条再问模型 */
-        合并插话(s, &出错);
+        int 本轮插话 = 合并插话(s, &出错);
         if (出错) break;
+        /* 9.1.9：最后一轮里刚插进来的话，多给 1 轮专门回它（用过就作废，绝不续） */
+        if (本轮插话 > 0 && turn + 1 >= s->cfg->max_turns) 补一轮 = 1;
+        if (turn >= s->cfg->max_turns) 补一轮 = 0;
 
         /* 压缩检查 */
         if (session_compress_auto(s)) hooks_run("compress", s, NULL, NULL, NULL, NULL);
@@ -3129,153 +3483,22 @@ int session_send(Session *s, const char *input) {
          * 等整批结果都补齐后再落盘（见循环末尾）。
          */
 
-        /* 逐个执行 */
-        for (int i = 0; i < r.call_count; i++) {
-            if (g_llm_tick) g_llm_tick();
-            if (g_llm_abort) {
-                for (int k = i; k < r.call_count; k++) {
-                    cJSON *tm = 新历史消息("tool");
-                    cJSON_AddStringToObject(tm, "tool_call_id", r.calls[k].id);
-                    cJSON_AddStringToObject(tm, "content", "已中断，此调用未执行");
-                    cJSON_AddItemToArray(s->messages, tm);
-                }
-                出错 = 1;
-                break;
-            }
-            /*
-             * 8.4.44：工具名不在本次表里（模型幻觉/旧缓存表）。
-             * 只跳过这一条，给个说明性结果，同批其它调用照常执行。
-             */
-            if (r.calls[i].invalid) {
-                cJSON *tm = 新历史消息("tool");
-                cJSON_AddStringToObject(tm, "tool_call_id",
-                                        r.calls[i].id ? r.calls[i].id : "call_0");
-                char 说明[512];
-                snprintf(说明, sizeof(说明),
-                         "这个工具名（%.80s）不在本次可用的工具表里，该调用被跳过；"
-                         "同批其它调用已照常执行。请从可用工具里选一个，不要编造工具名。",
-                         r.calls[i].name ? r.calls[i].name : "");
-                cJSON_AddStringToObject(tm, "content", 说明);
-                cJSON_AddItemToArray(s->messages, tm);
-                char 提示[256];
-                snprintf(提示, sizeof(提示), "工具「%.80s」不存在，已跳过该调用",
-                         r.calls[i].name ? r.calls[i].name : "");
-                通知(s, "系统", 提示);
-                continue;
-            }
-
-            const char *name = r.calls[i].name;
-            /*
-             * 8.4.40 兜底：上一轮参数被落盘成 {"_原文":…,"_开头":…,"_省略":…}，
-             * 模型会把占位形状当真实参数照抄，这里读回原文再校验。
-             */
-            还原占位(s, &r.calls[i]);
-            const char *argstr = r.calls[i].arguments.data ? r.calls[i].arguments.data : "{}";
-
-            if (!tool_validate(name, r.calls[i].args)) {
-                cJSON *tm = 新历史消息("tool");
-                cJSON_AddStringToObject(tm, "tool_call_id",
-                                        r.calls[i].id ? r.calls[i].id : "call_0");
-                {
-                    const char *占 = 像占位参数(argstr) ? "1" : "0";
-                    char 说明[512];
-                    if (!strcmp(占, "1"))
-                        snprintf(说明, sizeof(说明),
-                                 "参数无效，已跳过该调用。你这次发的参数是超长参数的占位"
-                                 "（{\"_落盘省略\":…}），不是真的参数。请重新完整发送一次参数，"
-                                 "不要照抄占位，也不要用「读文件」去读它——直接重发即可。");
-                    else
-                        snprintf(说明, sizeof(说明),
-                                 "参数无效，已跳过该调用（工具「%.80s」的必填字段或类型不符合要求）。"
-                                 "请核对后重新发送。", name);
-                    cJSON_AddStringToObject(tm, "content", 说明);
-                }
-                cJSON_AddItemToArray(s->messages, tm);
-                char 提示[256];
-                snprintf(提示, sizeof(提示), "工具「%.80s」参数无效，已跳过该调用", name);
-                通知(s, "系统", 提示);
-                continue;
-            }
-
-            /* 防死循环：同样参数连续 3 次就中止 */
-            char 签名[1024];
-            snprintf(签名, sizeof(签名), "%s|%s", name, argstr);
-            if (!strcmp(签名, 上次签名)) {
-                重复次数++;
-                if (重复次数 >= 3) {
-                    通知(s, "系统", "检测到同一个工具反复用相同参数调用，已中止。换个思路试试。");
-                    /*
-                     * 关键：这条 assistant 消息里可能有多个 tool_calls，
-                     * 如果直接跳出，后面的调用就没有对应的 tool 结果，
-                     * 历史就坏了 —— 服务端会一直回 400（interrupts a tool batch）。
-                     * 所以剩下的调用一律补一条“未执行”的结果。
-                     */
-                    for (int k = i; k < r.call_count; k++) {
-                        cJSON *tm = 新历史消息("tool");
-                        cJSON_AddStringToObject(tm, "tool_call_id",
-                                                r.calls[k].id ? r.calls[k].id : "call_0");
-                        cJSON_AddStringToObject(tm, "content", "（因防重复中止，此调用未执行）");
-                        cJSON_AddItemToArray(s->messages, tm);
-                    }
-                    存盘(s);
-                    llm_result_free(&r);
-                    出错 = 1;
-                    goto 结束;
-                }
-            } else {
-                snprintf(上次签名, sizeof(上次签名), "%s", 签名);
-                重复次数 = 0;
-            }
-
-            /* 摘要给界面看 */
-            if (s->cb.on_tool) {
-                char 摘要[256] = {0};
-                cJSON *args = r.calls[i].args;
-                if (args) {
-                    const char *v = arg_str(args, "path", NULL);
-                    if (!v) v = arg_str(args, "command", NULL);
-                    if (!v) v = arg_str(args, "url", NULL);
-                    if (!v) v = arg_str(args, "名字", NULL);
-                    if (v) snprintf(摘要, sizeof(摘要), "%s", v);
-                }
-                s->cb.on_tool(name, 摘要, s->cb.ud);
-            }
-
-            /* 工具前后钩子：审计 / 限流 / 记录用 */
-            {
-                char *参 = r.calls[i].args ? cJSON_PrintUnformatted(r.calls[i].args) : NULL;
-                hooks_run("tool_before", s, NULL, NULL, name, 参);
-                cJSON_free(参);
-            }
-
-            char *result = execute_tool(s, name, r.calls[i].args);
-            if (g_llm_abort) 出错 = 1;
-            hooks_run("tool_after", s, NULL, NULL, name, NULL);
-
-            /* 数据视图拿完整原文；模型只拿按 MAX_TOOL_OUTPUT 截过的版本 */
-            if (result && s->cb.on_tool_result)
-                s->cb.on_tool_result(name, result, s->cb.ud);
-            if (result) result = 落盘大输出(s, name, result);
-            if (result) result = 截断输出(s->cfg, name, result);
-
-            /* 加 tool 消息 */
-            cJSON *tm = 新历史消息("tool");
-            cJSON_AddStringToObject(tm, "tool_call_id",
-                                    r.calls[i].id ? r.calls[i].id : "call_0");
-            cJSON_AddStringToObject(tm, "content", result ? result : "（无结果）");
-            cJSON_AddItemToArray(s->messages, tm);
-
-            free(result);
+        if (执行一批工具(s, &r, 上次签名, sizeof(上次签名), &重复次数, &连续只读)) 出错 = 1;
+        else if (连续只读 == 只读报警) {
+            /* 只给模型看，不弹给用户：催它别再只看、直接动手 */
+            cJSON *um = 新历史消息("user");
+            char 催[256];
+            snprintf(催, sizeof(催),
+                     "已连续只读 %d 轮，没有任何改动。别再看，直接动手改，或者一句话说明卡在哪。",
+                     只读报警);
+            cJSON_AddStringToObject(um, "content", 催);
+            cJSON_AddItemToArray(s->messages, um);
+        } else if (连续只读 >= 只读中止) {
+            通知(s, "系统", "已连续只读 20 轮没动手，先停下来");
+            出错 = 1;
         }
-
-        挂工具图片(s);
-
-        /* 整批结果齐了再落盘：文件里永远不会有“半批” */
-        if (存盘(s)) 出错 = 1;
-        llm_result_free(&r);
     }
 
-结束:
     /* 收尾对账：任何提前退出（中断/上限/防重复）都可能留下悬空调用 */
     if (修历史(s)) {
         if (s->cb.on_text)
@@ -3290,7 +3513,8 @@ int session_send(Session *s, const char *input) {
     /* 轮数用完还排着的插话，至少记进历史，别悄悄丢 */
     {
         int 忽略 = 0;
-        合并插话(s, &忽略);
+        if (合并插话(s, &忽略) > 0)
+            通知(s, "系统", "插话已记下，但轮次用完了，没来得及回");
     }
     /* 图只在收到它的这一轮真发给模型；一轮结束就永久折成带路径的文字占位，
      * 会话文件里不再留 base64，以后靠路径用「看图」重开。 */
@@ -3308,50 +3532,12 @@ int session_send(Session *s, const char *input) {
         出错 = 1;
     }
 
-    /* 每 N 轮更新交接（项目表 10.3） */
+    /* 每 N 轮更新交接 */
     if (!出错 && !g_llm_abort && s->cfg->handoff_every > 0 && s->已用轮数 % s->cfg->handoff_every == 0) {
         handoff_update(s);
     }
 
-    /*
-     * 回合结束钩子：通知脚本挂这里，不再依赖 AI 记不记得去跑。
-     * 取最后一条助手正文作为 MXY_REPLY。
-     */
-    {
-        char *末次回复 = NULL;
-        for (int i = cJSON_GetArraySize(s->messages) - 1; i >= 0; i--) {
-            cJSON *m = cJSON_GetArrayItem(s->messages, i);
-            cJSON *r2 = cJSON_GetObjectItem(m, "role");
-            if (!cJSON_IsString(r2) || strcmp(r2->valuestring, "assistant")) continue;
-            cJSON *c2 = cJSON_GetObjectItem(m, "content");
-            if (cJSON_IsString(c2) && c2->valuestring && *c2->valuestring) {
-                末次回复 = c2->valuestring;
-                break;
-            }
-        }
-        if (出错) {
-            const char *原因;
-            if (g_llm_abort) 原因 = "已中断";
-            else if (最近错误[0]) 原因 = 最近错误;
-            else 原因 = "(内核未提供原因)";
-
-            const char *种类 = 错误种类(最近错误, 最近curl码, 最近http码, g_llm_abort);
-            /* 结构化字段：钩子直接判断，不用解析中文 */
-            setenv("MXY_ERROR_KIND", 种类, 1);
-            char 码[16];
-            snprintf(码, sizeof(码), "%d", 最近curl码);
-            setenv("MXY_CURL_CODE", 最近curl码 ? 码 : "", 1);
-            snprintf(码, sizeof(码), "%d", 最近http码);
-            setenv("MXY_HTTP_CODE", 最近http码 ? 码 : "", 1);
-
-            hooks_run("turn_error", s, NULL, 原因, NULL, NULL);
-
-            unsetenv("MXY_ERROR_KIND");
-            unsetenv("MXY_CURL_CODE");
-            unsetenv("MXY_HTTP_CODE");
-        }
-        else       hooks_run("turn_end", s, 末次回复, NULL, NULL, NULL);
-    }
+    回合结束钩子(s, 出错, 最近错误, 最近curl码, 最近http码);
     hooks_state(s, 0);
 
     return 出错 ? -1 : 0;

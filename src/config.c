@@ -1,5 +1,9 @@
 /*
  * config.c —— 配置读取实现
+ * 本文件主要函数：
+ *   config_init   读配置、补默认值
+ *   config_locate 按发现顺序找配置文件
+ *   config_is_dangerous 危险命令清单匹配
  */
 
 #ifndef _GNU_SOURCE
@@ -48,6 +52,8 @@ void config_init(Config *c) {
     snprintf(c->reasoning, sizeof(c->reasoning), "medium");
     snprintf(c->workspace, sizeof(c->workspace), "/sdcard/MXY");
 
+    c->temperature = -1.0; /* 9.1.6：默认不发，保持服务端默认行为 */
+    c->max_tokens = 0;
     c->context_k = 128;
     c->max_turns = 50;
     c->handoff_every = 0;   /* 默认关闭自动交接：每 N 轮会多调一次模型；/handoff 可手动更新 */
@@ -114,7 +120,7 @@ void config_free(Config *c) {
 }
 
 /* ============================================================
- * 路径发现（项目表 4.1 的顺序）
+ * 路径发现
  * ============================================================ */
 
 void config_locate(char *out, size_t n) {
@@ -243,6 +249,14 @@ static int apply_kv(Config *c, const char *key, const char *val) {
     if (!strcmp(key, "MODEL")) return set_str(c->model, sizeof(c->model), val);
     if (!strcmp(key, "REASONING")) return set_str(c->reasoning, sizeof(c->reasoning), val);
     if (!strcmp(key, "CURL")) return set_str(c->curl, sizeof(c->curl), val);
+    if (!strcmp(key, "TEMPERATURE") || !strcmp(key, "温度")) {
+        if (!*val) { c->temperature = -1.0; return 1; }
+        return parse_ratio(val, 0.0, 2.0, &c->temperature);
+    }
+    if (!strcmp(key, "MAX_TOKENS") || !strcmp(key, "最大输出")) {
+        if (!*val) { c->max_tokens = 0; return 1; }
+        return parse_int(val, 1, 2000000, &c->max_tokens);
+    }
     if (!strcmp(key, "WORKSPACE")) return set_str(c->workspace, sizeof(c->workspace), val);
     if (!strcmp(key, "UI_STYLE")) return set_str(c->ui_style, sizeof(c->ui_style), val);
     if (!strcmp(key, "CONTEXT_K")) return parse_int(val, 1, 1000000, &c->context_k);

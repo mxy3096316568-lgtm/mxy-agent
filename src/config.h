@@ -1,8 +1,6 @@
 /*
  * config.h —— 配置读取
  *
- * 对应项目表 4.1 和 5.1。
- *
  * 所有可调项都在 工作区/配置/config.txt 里，每轮对话前重读，
  * 改完立即生效，不用重启。
  *
@@ -25,6 +23,8 @@ typedef struct {
     char model[128];
     char reasoning[16];        /* low / medium / high */
     char curl[MAX_PATH_LEN];   /* 可选：手动指定 curl 路径，空 = 自动找 */
+    double temperature;        /* 温度；<0 = 不发给服务端（用服务端默认） */
+    int  max_tokens;           /* 最大输出 token；0 = 不发 */
 
     /* 上下文 */
     int  context_k;            /* 上下文容量（K） */
@@ -38,7 +38,7 @@ typedef struct {
     int  reply_spill_chars;    /* 我的回复超过多少字符就落盘，0 = 不落盘 */
     int  args_spill_chars;     /* 工具调用参数超过多少字符就落盘，0 = 不落盘 */
 
-    /* 压缩（对应项目表 3.1） */
+    /* 压缩 */
     double prompt_at;          /* 提示阈值，默认 0.55（建议写交接） */
     double clean_at;           /* 清理阈值，默认 0.65 */
     double archive_at;         /* 归档阈值，默认 0.80 */
@@ -86,7 +86,7 @@ typedef struct {
 /* 初始化默认值 */
 void config_init(Config *c);
 
-/* 找到配置文件路径（按项目表的发现顺序），写进 out */
+/* 找到配置文件路径，写进 out */
 void config_locate(char *out, size_t n);
 
 /* 读配置。path 为 NULL 时自动定位。返回 0 成功 */

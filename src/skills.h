@@ -1,7 +1,5 @@
 /*
  * skills.h —— Skill 读取
- *
- * 对应项目表 7.1。
  * skills 目录下 .md 的内容拼进系统提示词，合计最多 12000 字。
  */
 #ifndef MXY_SKILLS_H

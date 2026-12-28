@@ -1,5 +1,9 @@
 /*
  * term.c —— 终端控制实现
+ * 本文件主要函数：
+ *   term_raw_on   进原始模式
+ *   term_fit      按窗口大小布局
+ *   term_puts_at  在指定位置写一段
  */
 
 #ifndef _GNU_SOURCE

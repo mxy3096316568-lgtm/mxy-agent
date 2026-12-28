@@ -5,6 +5,11 @@
  *   mxy                启动界面
  *   mxy --检查          只检查配置
  *   mxy --工作区 路径    临时指定工作区
+ * 本文件主要函数：
+ *   main     命令行入口，分派各种参数
+ *   统计     mxy --统计 固定开销统计
+ *   自检     mxy --检查 配置自检
+ *   建目录树 首次建工作区目录
  */
 
 #ifndef _GNU_SOURCE
@@ -72,6 +77,9 @@ static int 批confirm(const char *name, const char *detail, void *ud) {
     return -2;
 }
 
+/* -p 要接上的历史会话 id（--resume 给的，或 --continue 挑出来的） */
+static char g_续接sid[256] = {0};
+
 static int 一次性(Config *cfg, const char *prompt) {
     if (!prompt || !*prompt) { printf("没有输入\n"); return 1; }
 
@@ -101,6 +109,28 @@ static int 一次性(Config *cfg, const char *prompt) {
 
     Session *s = session_new(cfg, cb);
     if (!s) { printf("建会话失败\n"); return 2; }
+
+    /* 9.1.6 --resume <sid> / --continue：接着上次那个会话说 */
+    if (g_续接sid[0]) {
+        char 目标[256] = {0};
+        if (!strcmp(g_续接sid, "@最新")) {
+            /* --continue：列表里第一条就是最新的 */
+            cJSON *list = memory_list_sessions(cfg);
+            cJSON *it = cJSON_GetArrayItem(list, 0);
+            cJSON *sid = it ? cJSON_GetObjectItem(it, "sid") : NULL;
+            if (cJSON_IsString(sid)) snprintf(目标, sizeof(目标), "%s", sid->valuestring);
+            cJSON_Delete(list);
+            if (!目标[0]) { printf("没有历史会话可续\n"); session_free(s); return 2; }
+        } else {
+            snprintf(目标, sizeof(目标), "%s", g_续接sid);
+        }
+        if (session_load(s, 目标) != 0) {
+            printf("接不上会话 %s（读不到或已删）\n", 目标);
+            session_free(s);
+            return 2;
+        }
+        if (!g_json_mode) printf("[续接] %s  %s\n", s->sid, s->title);
+    }
 
     /* 静默收集正文：json 模式只输出一个对象 */
     StrBuf 正文;
@@ -438,12 +468,14 @@ static void 打印用法(void) {
     printf("  mxy --测试           直接发一个最小请求，看服务端返回什么\n");
     printf("  mxy --统计           看每轮固定开销（系统提示词/工具/交接）\n");
     printf("  mxy --工作区 路径     临时指定工作区\n");
+    printf("  mxy -p --resume 会话  接上指定的历史会话说（后面跟要说的话）\n");
+    printf("  mxy -p --continue    接上最新的那个历史会话\n");
     printf("  mxy --版本           看版本\n");
     printf("\n");
     printf("进界面后的命令用斜杠开头，比如 /help\n");
 }
 
-/* 建工作区目录树（项目表 第三章） */
+/* 建工作区目录树 */
 static void 建目录树(const char *workspace) {
     static const char *子目录[] = {
         "01-源码", "02-文档", "03-临时", "04-成品", "05-交接",
@@ -714,6 +746,10 @@ int main(int argc, char **argv) {
             要工具 = 1;
         } else if (!strcmp(argv[i], "--一次性") || !strcmp(argv[i], "-p")) {
             if (i + 1 < argc) 一次性文本 = argv[++i];
+        } else if (!strcmp(argv[i], "--resume")) {
+            if (i + 1 < argc) snprintf(g_续接sid, sizeof(g_续接sid), "%s", argv[++i]);
+        } else if (!strcmp(argv[i], "--continue")) {
+            snprintf(g_续接sid, sizeof(g_续接sid), "%s", "@最新");
         } else if (!strcmp(argv[i], "--配置")) {
             只要配置 = 1;
             if (i + 1 < argc && argv[i + 1][0] != '-') 配置名字 = argv[++i];

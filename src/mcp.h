@@ -1,8 +1,6 @@
 /*
  * mcp.h —— MCP 客户端
  *
- * 对应项目表第二章。
- *
  * 只做 http 传输（POST JSON-RPC），不链接 libcurl，用 curl 子进程。
  *
  * 已实测：

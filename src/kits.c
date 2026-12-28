@@ -1,7 +1,10 @@
 /*
  * kits.c —— 工具包实现
- *
- * 对应项目表第一章和 5.5。
+ * 本文件主要函数：
+ *   kits_scan     扫工具包目录
+ *   kits_enable   启用一个工具包
+ *   kits_run_tool 调工具包里的工具
+ *   kits_index_text 拼工具包索引（进提示词）
  */
 
 #ifndef _GNU_SOURCE

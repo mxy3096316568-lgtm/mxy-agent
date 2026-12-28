@@ -1,5 +1,10 @@
 /*
  * compress.c —— 上下文压缩实现
+ * 本文件主要函数：
+ *   compress_estimate_tokens  估一段消息要多少 token
+ *   compress_split           切出要归档的老消息
+ *   compress_fold_cursor     折到某个游标（大折 + 写折卡）
+ *   compress_render_messages 拼请求时把折过的老消息换成折卡
  */
 
 #ifndef _GNU_SOURCE

@@ -1,5 +1,9 @@
 /*
  * commands.c —— 斜杠命令实现
+ * 本文件主要函数：
+ *   commands_load     从 配置/命令.txt 加载斜杠命令表
+ *   commands_parse    把「/命令 参数」拆成名字和参数
+ *   commands_help_text  生成 /help 那张表
  */
 
 #ifndef _GNU_SOURCE
@@ -29,6 +33,8 @@ static const struct { const char *n, *d, *t, *a; } 兜底[] = {
     {"kits",    "列出工具包",          "内置", "kits"},
     {"compact", "压缩上下文",          "内置", "compact"},
     {"img",     "附加本地图片给模型看",  "内置", "img"},
+    {"del",     "删掉第 N 个历史会话",    "内置", "delete"},
+    {"retry",   "重发上一条消息",        "内置", "retry"},
 };
 
 void commands_load(const Config *cfg) {

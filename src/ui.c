@@ -1,7 +1,7 @@
 /*
  * ui.c —— 完整 TUI
  *
- * 布局（项目表第六章，顺序固定）：
+ * 布局（顺序固定）：
  *
  *   ┌────────────────────────────┐
  *   │ 对话区（占满，可滚动）        │
@@ -18,6 +18,11 @@
  *   └────────────────────────────┘
  *
  * 响应式：宽 < 46 指标栏压缩；高 < 20 思考区最多 3 行。
+ * 本文件主要函数：
+ *   ui_init     初始化界面
+ *   ui_run      主事件循环
+ *   提交输入    回车后把一行交出去
+ *   ui_cleanup  退出时还原终端
  */
 
 #ifndef _GNU_SOURCE
@@ -57,6 +62,8 @@
 
 #define LOG_BYTES (256 * 1024)
 #define LOG_ROWS 4096
+
+#define 会话上限 32      /* 会话列表最多能装几条（配置里的「会话条数」不能超过它） */
 
 typedef struct {
     size_t start, length;
@@ -134,6 +141,11 @@ typedef struct {
     int  输入竖线;            /* 输入行左右竖线 */
     int  输入上边框;          /* 输入行上边框 */
     int  输入下边框;          /* 输入行下边框（状态栏前的分隔线） */
+
+    /* 9.1.6 等回复时的提示：阈值(秒) + 文案，按秒数从小到大 */
+    int  等阈值[4];
+    char 等提示[4][96];
+    int  会话条数;            /* 历史会话列表最多显示几条 */
 } Theme;
 
 typedef struct {
@@ -188,6 +200,12 @@ typedef struct {
     char 上一消息作者[16];
     double 补画至;            /* >0 时到点再整屏重画一次（应对恢复瞬间的假尺寸） */       /* 分隔线用：上一条消息是谁说的 */
     int  input_len;
+    int  input_pos;           /* 光标字节偏移，永远停在字符边界 */
+
+    /* ↑ 调历史输入 */
+    char 输入历史[20][512];
+    int  历史数;
+    int  历史位;              /* -1 = 不在翻历史 */
 
     char state[48];
     int  退出;
@@ -218,9 +236,9 @@ typedef struct {
     int  选会话;
     int  会话选中;
     int  会话条数;
-    char 会话sid[16][80];
-    char 会话题[16][160];
-    char 会话时[16][32];
+    char 会话sid[会话上限][80];
+    char 会话题[会话上限][160];
+    char 会话时[会话上限][32];
     int    状态帧;        /* 状态行的小动画 */
     unsigned long long 上次正文哈希;  /* 防同一条回复被渲染两次 */
     double 上次正文时间;
@@ -229,8 +247,75 @@ typedef struct {
 
 static void 冲刷插话(TUI *t);
 static void 追加输入(TUI *t, const char *s, size_t n);
+static void 重绘输入(TUI *t);
+
+/* ============================================================
+ * 9.1.5 输入拼字：凑齐一个合法 UTF-8 字符才交出去
+ * 旧版靠 100ms 超时猜一个汉字收没收完，跑久了超时就把首字节单独
+ * 交出去 → 输入框里一堆 ?。现在按字节计数攒，非法序列直接丢。
+ * ============================================================ */
+static unsigned char g_拼字[4];
+static int g_拼字需 = 0;   /* 这个字符一共几个字节 */
+static int g_拼字有 = 0;   /* 已经攒了几个 */
+
+static void 拼字复位(void) { g_拼字需 = 0; g_拼字有 = 0; }
+
+/* 喂一个字节；凑齐一个合法字符就写进 out（返回字节数），否则返回 0 */
+static int 拼utf8(unsigned char c, char *out) {
+    if (g_拼字需 == 0) {
+        if (c < 0x80) { out[0] = (char)c; out[1] = '\0'; return 1; }
+        int n = utf8_char_len(c);
+        /* 过长编码 / 代理 / 超范围的首字节，直接丢 */
+        if (n < 2 || n > 4 || c < 0xC2 || c > 0xF4) return 0;
+        g_拼字[0] = c;
+        g_拼字需 = n;
+        g_拼字有 = 1;
+        return 0;
+    }
+    if ((c & 0xC0) != 0x80) {
+        /* 半截字符后面跟了个新首字节：丢掉半截，这个字节按新字符重来 */
+        拼字复位();
+        return 拼utf8(c, out);
+    }
+    g_拼字[g_拼字有++] = c;
+    if (g_拼字有 < g_拼字需) return 0;
+    int n = g_拼字需;
+    unsigned char b = g_拼字[0];
+    int ok = 1;
+    if (b == 0xE0 && g_拼字[1] < 0xA0) ok = 0;
+    if (b == 0xED && g_拼字[1] >= 0xA0) ok = 0;
+    if (b == 0xF0 && g_拼字[1] < 0x90) ok = 0;
+    if (b == 0xF4 && g_拼字[1] >= 0x90) ok = 0;
+    if (ok) { memcpy(out, g_拼字, (size_t)n); out[n] = '\0'; }
+    拼字复位();
+    return ok ? n : 0;
+}
+
+/* 9.1.5 兜底闸：只留合法 UTF-8，非法字节丢掉（既不显示也不发出去） */
+static size_t 只留合法utf8(const char *s, size_t n, char *dst) {
+    size_t i = 0, k = 0;
+    while (i < n) {
+        unsigned char b = (unsigned char)s[i];
+        if (b < 0x80) { dst[k++] = (char)b; i++; continue; }
+        int m = utf8_char_len(b);
+        if (m < 2 || m > 4 || b < 0xC2 || b > 0xF4 || i + (size_t)m > n) { i++; continue; }
+        int ok = 1;
+        for (int j = 1; j < m; j++)
+            if (((unsigned char)s[i + (size_t)j] & 0xC0) != 0x80) ok = 0;
+        if (ok && b == 0xE0 && (unsigned char)s[i + 1] < 0xA0) ok = 0;
+        if (ok && b == 0xED && (unsigned char)s[i + 1] >= 0xA0) ok = 0;
+        if (ok && b == 0xF0 && (unsigned char)s[i + 1] < 0x90) ok = 0;
+        if (ok && b == 0xF4 && (unsigned char)s[i + 1] >= 0x90) ok = 0;
+        if (ok) { memcpy(dst + k, s + i, (size_t)m); k += (size_t)m; }
+        i += (size_t)m;
+    }
+    return k;
+}
 
 static TUI *g_tui = NULL;
+
+/* 回调里的 ud 是指向 TUI 的指针；没给就用全局那一个 */
+static TUI *取TUI(void *ud) { return ud ? (TUI *)ud : g_tui; }
 static int g_inbox_fd = -1;   /* ~/.mxy/inbox 读端；EOF/EIO/被替换就重开 */
 static int g_inbox_keep = -1; /* 自己占一个写端：没它时 poll 会一直 POLLHUP 空转 */
 static char g_inbox_path[MAX_PATH_LEN * 2];
@@ -287,6 +372,93 @@ static void 重绘(TUI *t);
 
 static const char *等待文案(const TUI *t) {
     return t->theme.思考显示 == 思考关闭 ? "等待回复" : t->theme.思考中;
+}
+
+/* 等了 已等 秒，该显示哪句提示（配置里秒数最大的那条）。静态缓冲，调一次用一次 */
+static const char *等回复提示(const TUI *t, double 已等) {
+    static char 缓冲[128];
+    int 选中 = -1;
+    for (int i = 0; i < 4; i++) {
+        if (t->theme.等阈值[i] > 0 && 已等 > t->theme.等阈值[i]) {
+            if (选中 < 0 || t->theme.等阈值[i] > t->theme.等阈值[选中]) 选中 = i;
+        }
+    }
+    if (选中 < 0) return "";
+    snprintf(缓冲, sizeof(缓冲), "  %s", t->theme.等提示[选中]);
+    return 缓冲;
+}
+
+/* ============================================================
+ * 9.1.6 输入框光标：字节偏移永远落在 UTF-8 字符边界上
+ * ============================================================ */
+
+/* pos 前面那个字符的起始字节（pos<=0 返回 0） */
+static int 前一字符起(const TUI *t, int pos) {
+    if (pos > t->input_len) pos = t->input_len;
+    if (pos <= 0) return 0;
+    int i = pos - 1;
+    while (i > 0 && ((unsigned char)t->input[i] & 0xC0) == 0x80) i--;
+    return i;
+}
+
+/* Ctrl+W：删掉光标前一个词（连着的空格一起删） */
+static void 删前一词(TUI *t) {
+    int p = t->input_pos;
+    while (p > 0 && t->input[p - 1] == ' ') p--;
+    while (p > 0 && t->input[p - 1] != ' ' && t->input[p - 1] != '\n') p--;
+    if (p == t->input_pos) return;
+    memmove(t->input + p, t->input + t->input_pos, (size_t)(t->input_len - t->input_pos) + 1);
+    t->input_len -= t->input_pos - p;
+    t->input_pos = p;
+}
+
+/* pos 这个字符之后的偏移（pos>=input_len 返回 input_len） */
+static int 后一字符末(const TUI *t, int pos) {
+    if (pos < 0) pos = 0;
+    if (pos >= t->input_len) return t->input_len;
+    int n = utf8_char_len((unsigned char)t->input[pos]);
+    if (n < 1) n = 1;
+    if (pos + n > t->input_len) n = t->input_len - pos;
+    return pos + n;
+}
+
+/* 回车提交时压进历史（同样的连着不重复存，最多 20 条） */
+static void 压输入历史(TUI *t, const char *s) {
+    if (!s || !*s) { t->历史位 = -1; return; }
+    if (t->历史数 > 0 && !strcmp(t->输入历史[t->历史数 - 1], s)) { t->历史位 = -1; return; }
+    if (t->历史数 >= 20) {
+        memmove(t->输入历史[0], t->输入历史[1], sizeof(t->输入历史[0]) * 19);
+        t->历史数 = 19;
+    }
+    snprintf(t->输入历史[t->历史数], sizeof(t->输入历史[0]), "%s", s);
+    t->历史数++;
+    t->历史位 = -1;
+}
+
+/* 方向 -1 = 更旧的，+1 = 更新的；翻过最新那条就清空输入框 */
+static void 翻输入历史(TUI *t, int 方向) {
+    if (t->历史数 <= 0) return;
+    int 位;
+    if (t->历史位 < 0) {
+        if (方向 > 0) return;              /* 没在翻历史时按 ↓ 不动 */
+        位 = t->历史数 - 1;                /* 第一次按 ↑：最新那条 */
+    } else {
+        位 = t->历史位 + 方向;
+        if (位 < 0) 位 = 0;
+        if (位 >= t->历史数) {
+            t->历史位 = -1;
+            t->input[0] = '\0';
+            t->input_len = 0;
+            t->input_pos = 0;
+            重绘输入(t);
+            return;
+        }
+    }
+    t->历史位 = 位;
+    snprintf(t->input, sizeof(t->input), "%s", t->输入历史[位]);
+    t->input_len = (int)strlen(t->input);
+    t->input_pos = t->input_len;
+    重绘输入(t);
 }
 
 static void 窗口变了(int sig) {
@@ -410,10 +582,8 @@ void ui_tick(void) {
             /* 保底心跳：哪怕服务端一个字都没回，秒数也要一直动 */
             const char *补 = "";
             if (!t->首字已到) {
-                if (已等 > 120) 补 = "  已等 2 分钟，可按 ESC 中断";
-                else if (已等 > 60) 补 = "  仍在思考（高强度模型本就慢）";
-                else if (已等 > 20) 补 = "  网络可能较慢";
-                else if (已等 > 5) 补 = "  仍在等待服务端…";
+                /* 阈值和文案都在 界面.txt 的 等提示1~4 里（秒数最大的那条生效） */
+                补 = 等回复提示(t, 已等);
             } else if (t->theme.思考显示 != 思考关闭)
                 补 = "  Tab 看数据";
             snprintf(新, sizeof(新), "%s %ds%s", 等待文案(t), (int)已等, 补);
@@ -1246,6 +1416,13 @@ static void 主题默认(Theme *th) {
     抄(th->思考中, sizeof(th->思考中), "思考中");
     抄(th->思考完成, sizeof(th->思考完成), "思考完成 {秒}s · Tab 查看");
 
+    /* 9.1.6 等回复时的提示（秒数 + 文案），按秒数从小到大 */
+    th->等阈值[0] = 5;   抄(th->等提示[0], sizeof(th->等提示[0]), "仍在等待服务端…");
+    th->等阈值[1] = 20;  抄(th->等提示[1], sizeof(th->等提示[1]), "网络可能较慢");
+    th->等阈值[2] = 60;  抄(th->等提示[2], sizeof(th->等提示[2]), "仍在思考（高强度模型本就慢）");
+    th->等阈值[3] = 120; 抄(th->等提示[3], sizeof(th->等提示[3]), "已等 2 分钟，可按 ESC 中断");
+    th->会话条数 = 15;
+
     抄(th->指标显示, sizeof(th->指标显示), "未命中输入,上下文,模型,出,缓存,速度,首字,阈值");
 
     抄(th->标签输入, sizeof(th->标签输入), "输入");
@@ -1396,6 +1573,28 @@ static void 载入主题(TUI *t) {
         else if (!strcmp(k, "输入竖线")) t->theme.输入竖线 = config_parse_bool(v, t->theme.输入竖线);
         else if (!strcmp(k, "输入上边框")) t->theme.输入上边框 = config_parse_bool(v, t->theme.输入上边框);
         else if (!strcmp(k, "输入下边框")) t->theme.输入下边框 = config_parse_bool(v, t->theme.输入下边框);
+
+        /* 9.1.6：等回复时的提示，写成「秒数|文案」，一行一条 */
+        else if (!strncmp(k, "等提示", strlen("等提示")) && k[strlen("等提示")] >= '1' && k[strlen("等提示")] <= '4' && k[strlen("等提示") + 1] == '\0') {
+            int i = k[strlen("等提示")] - '1';
+            char *竖 = strchr(v, '|');
+            if (竖) {
+                *竖 = '\0';
+                char *秒文 = str_trim_inplace(v);
+                int 秒 = atoi(秒文);
+                if (秒 > 0 && 秒 <= 3600) t->theme.等阈值[i] = 秒;
+                char *文案 = str_trim_inplace(竖 + 1);
+                抄(t->theme.等提示[i], sizeof(t->theme.等提示[i]), 文案);
+            } else {
+                log_debug("界面.txt 等提示要写成「秒数|文案」");
+            }
+        }
+        else if (!strcmp(k, "会话条数")) {
+            int n = atoi(v);
+            if (n < 1) n = 1;
+            if (n > 会话上限) n = 会话上限;
+            t->theme.会话条数 = n;
+        }
     }
     free(content);
 }
@@ -1565,7 +1764,7 @@ static void 画会话选择(TUI *t) {
         int idx = 起 + i - 2;      /* 前两行是标题和分隔线 */
 
         if (i == 0) {
-            snprintf(行, sizeof(行), "  历史会话 · ↑↓ 选择 · Enter 打开 · Esc 取消");
+            snprintf(行, sizeof(行), "  历史会话 · ↑↓ 选择 · Enter 打开 · d 删除 · Esc 取消");
         } else if (i == 1) {
             snprintf(行, sizeof(行), "  ─────────────────────────────────────────────");
         } else if (idx >= 0 && idx < t->会话条数) {
@@ -1627,6 +1826,59 @@ static void 画状态行(TUI *t) {
     }
 }
 
+/* 一个字符在终端占几列（跟 term_fit / display_width 同一套规则） */
+static int 单字宽(const unsigned char *p, int n) {
+    if (n <= 2) return 1;
+    unsigned cp = 0;
+    if (n == 3) cp = ((unsigned)p[0] & 0x0F) << 12 | ((unsigned)p[1] & 0x3F) << 6 | (p[2] & 0x3F);
+    else cp = ((unsigned)p[0] & 0x07) << 18 | ((unsigned)p[1] & 0x3F) << 12 |
+              ((unsigned)p[2] & 0x3F) << 6 | (p[3] & 0x3F);
+    if (cp >= 0x2500 && cp <= 0x25FF) return 1;
+    return 2;
+}
+
+/* s 的前 n 个字节占几列 */
+static int 段宽(const char *s, int n) {
+    int w = 0;
+    const unsigned char *p = (const unsigned char *)s;
+    const unsigned char *e = p + n;
+    while (p < e && *p) {
+        int k = utf8_next(p);
+        if (p + k > e) break;
+        w += 单字宽(p, k);
+        p += k;
+    }
+    return w;
+}
+
+/* 9.1.6：删掉光标前那个字符（退格），光标跟着往回挪 */
+static void 删光标前一字符(TUI *t) {
+    if (t->input_pos < 0) t->input_pos = 0;
+    if (t->input_pos > t->input_len) t->input_pos = t->input_len;
+    if (t->input_pos == 0) return;
+    int 前 = 前一字符起(t, t->input_pos);
+    int 尾 = t->input_len - t->input_pos;
+    memmove(t->input + 前, t->input + t->input_pos, (size_t)尾 + 1);
+    t->input_len -= t->input_pos - 前;
+    t->input_pos = 前;
+}
+
+/* 从 pos 往前退，直到宽度不超过 maxw；返回新的起点字节偏移（用于输入框横向滚动） */
+static int 回退到宽(const char *s, int pos, int maxw) {
+    int 列 = 0, i = pos;
+    while (i > 0) {
+        int j = i - 1;
+        while (j > 0 && ((unsigned char)s[j] & 0xC0) == 0x80) j--;
+        int k = utf8_next((const unsigned char *)s + j);
+        if (j + k > i) k = i - j;
+        int w = 单字宽((const unsigned char *)s + j, k);
+        if (列 + w > maxw) break;
+        列 += w;
+        i = j;
+    }
+    return i;
+}
+
 static void 画输入框(TUI *t) {
     char 提示缓冲[32];
     snprintf(提示缓冲, sizeof(提示缓冲), "%s", t->busy ? t->theme.插话提示 : t->theme.输入前缀);
@@ -1646,18 +1898,48 @@ static void 画输入框(TUI *t) {
     if (宽 < 1) 宽 = 1;
     char fitted[8192];
 
+    int 光标列 = 0;
     if (t->input_len == 0) {
         /* 空输入时显示占位提示，用户一打字就被真实内容覆盖 */
         term_fit(t->theme.输入提示, 宽, fitted, sizeof(fitted));
         printf("%s%s%s", t->theme.系统, fitted, t->theme.重置);
     } else {
-        term_fit(t->input, 宽, fitted, sizeof(fitted));
-        fputs(fitted, stdout);
+        /* 9.1.6：按光标位置横向滚动，光标那一格反显 */
+        if (t->input_pos < 0) t->input_pos = 0;
+        if (t->input_pos > t->input_len) t->input_pos = t->input_len;
+        int 起 = 回退到宽(t->input, t->input_pos, 宽 > 1 ? 宽 - 1 : 0);
+        int 列 = 0, i = 起, 画过光标 = 0;
+        while (列 < 宽) {
+            if (!画过光标 && i == t->input_pos) {
+                if (i < t->input_len) {
+                    const unsigned char *cp = (const unsigned char *)t->input + i;
+                    int k = utf8_next(cp);
+                    if (i + k > t->input_len) k = t->input_len - i;
+                    int w = 单字宽(cp, k);
+                    if (列 + w > 宽) break;
+                    printf("%s%.*s%s", t->theme.强调, k, (const char *)cp, t->theme.重置);
+                    列 += w; i += k;
+                } else {
+                    printf("%s %s", t->theme.强调, t->theme.重置);
+                    列 += 1;
+                }
+                画过光标 = 1;
+                continue;
+            }
+            if (i >= t->input_len) { putchar(' '); 列++; continue; }
+            const unsigned char *cp = (const unsigned char *)t->input + i;
+            int k = utf8_next(cp);
+            if (i + k > t->input_len) k = t->input_len - i;
+            int w = 单字宽(cp, k);
+            if (列 + w > 宽) break;
+            fwrite(cp, 1, (size_t)k, stdout);
+            列 += w; i += k;
+        }
+        光标列 = 段宽(t->input + 起, t->input_pos - 起);
     }
 
-    int cw = display_width(t->input);
-    if (cw > 宽) cw = 宽;
-    term_goto(t->input_row, 左 + display_width(提示) + cw);
+    if (光标列 > 宽) 光标列 = 宽;
+    term_goto(t->input_row, 左 + display_width(提示) + 光标列);
 }
 
 /* 只重画输入框这一行：打字时用它，省掉整屏重绘的卡顿 */
@@ -1807,7 +2089,7 @@ static void 消息分隔(TUI *t, const char *who) {
 }
 
 void ui_on_text(const char *who, const char *text, void *ud) {
-    TUI *t = ud ? (TUI *)ud : g_tui;
+    TUI *t = 取TUI(ud);
     if (!t || !who || !text) return;
 
     /*
@@ -2008,8 +2290,8 @@ void ui_feed_key(unsigned char k) {
     TUI *t = g_tui;
     if (!t) return;
 
-    /* 忙碌时输入的是插话：换行只当空格，回车才提交，避免一段话被拆成多条 */
-    if (k == '\n') k = ' ';
+    /* 忙碌时输入的是插话：\n 也当回车提交（软键盘有时发 LF 不发 CR） */
+    if (k == '\n') k = '\r';
 
     /*
      * 忙碌时的回车：先不立刻入队。
@@ -2028,67 +2310,40 @@ void ui_feed_key(unsigned char k) {
         }
         return;
     }
-    if (0) {
-        if (t->input_len > 0) {
-            char *s = str_dup(t->input);
-            if (!s) { t->队列提示 = "内存不足，输入已保留"; 重绘(t); return; }
-            char *t2 = str_trim_inplace(s);
-            int is_cmd = *t2 == '/' && commands_is_command(t2);
-            if (is_cmd && t->命令排队数 >= 4) t->队列提示 = "命令队列已满，输入已保留";
-            else if (is_cmd && strlen(t2) >= sizeof(t->命令排队[0])) t->队列提示 = "命令过长，输入已保留";
-            else if (!is_cmd && *t2 && t->排队数 >= 8) t->队列提示 = "插话队列已满，输入已保留";
-            else t->队列提示 = NULL;
-            if (t->队列提示) {
-                free(s);
-                重绘(t);
-                return;
-            }
-            t->input[0] = '\0';
-            t->input_len = 0;
-
-            if (is_cmd) {
-                snprintf(t->命令排队[t->命令排队数++], sizeof(t->命令排队[0]), "%s", t2);
-                char 提示[600];
-                const char *模板 = t->theme.命令排队文案;
-                const char *位 = strstr(模板, "{命令}");
-                if (位) {
-                    int 前 = (int)(位 - 模板);
-                    if (前 > (int)sizeof(提示) - 1) 前 = (int)sizeof(提示) - 1;
-                    snprintf(提示, sizeof(提示), "%.*s%s%s", 前, 模板, t2, 位 + sizeof("{命令}") - 1);
-                } else {
-                    snprintf(提示, sizeof(提示), "%s%s", 模板, t2);
-                }
-                加折行(t, "", 提示, COL_SYS);
-                日志加(t, "\n");
-                日志加(t, 提示);
-                日志加(t, "\n");
-            } else if (*t2) {
-                memmove(s, t2, strlen(t2) + 1);
-                提交插话(t, s);
-                s = NULL; /* 队列接管 s */
-            }
-            free(s);
-            重绘(t);
-        }
-        return;
-    }
 
     if (k == 0x7f || k == 0x08) {
-        if (t->input_len > 0) {
-            int i = t->input_len - 1;
-            while (i > 0 && ((unsigned char)t->input[i] & 0xC0) == 0x80) i--;
-            t->input_len = i;
-            t->input[i] = '\0';
+        if (t->input_pos > 0) {
+            删光标前一字符(t);
             重绘输入(t);
         }
         return;
     }
 
-    if (k >= 0x20 && t->input_len + 1 < (int)sizeof(t->input) - 1) {
-        t->input[t->input_len++] = (char)k;
-        t->input[t->input_len] = '\0';
-        if (t->待发至 > 0) t->待发至 = 现在秒2() + 1.0;   /* 还在写，继续等 */
-        重绘输入(t);
+    /* 9.1.5：多字节字符先攒够再进输入框，半个汉字不入缓冲 */
+    if (k >= 0x20) {
+        char 一个[8] = {0};
+        if (k < 0x80) {
+            拼字复位();
+            一个[0] = (char)k;
+            一个[1] = '\0';
+        } else {
+            int m = 拼utf8(k, 一个);
+            if (m <= 0) return;                 /* 还没凑齐，等后面的字节 */
+        }
+        if (t->input_len + (int)strlen(一个) < (int)sizeof(t->input) - 1) {
+            /* 9.1.6：插在光标处 */
+            if (t->input_pos < 0) t->input_pos = 0;
+            if (t->input_pos > t->input_len) t->input_pos = t->input_len;
+            size_t 长 = strlen(一个);
+            int 尾 = t->input_len - t->input_pos;
+            memmove(t->input + t->input_pos + 长, t->input + t->input_pos, (size_t)尾 + 1);
+            memcpy(t->input + t->input_pos, 一个, 长);
+            t->input_pos += (int)长;
+            t->input_len += (int)strlen(一个);
+            t->input[t->input_len] = '\0';
+            if (t->待发至 > 0) t->待发至 = 现在秒2() + 1.0;   /* 还在写，继续等 */
+            重绘输入(t);
+        }
     }
 }
 
@@ -2100,20 +2355,21 @@ static void 冲刷插话(TUI *t) {
     if (!t || t->input_len == 0) return;
 
     char *s = str_dup(t->input);
-    if (!s) { t->队列提示 = "内存不足，输入已保留"; return; }
+    if (!s) { t->队列提示 = "内存不足，输入已保留"; 重绘(t); return; }
     char *t2 = str_trim_inplace(s);
     int is_cmd = *t2 == '/' && commands_is_command(t2);
 
     if (is_cmd) {
-        if (t->命令排队数 >= 4) { t->队列提示 = "命令队列已满，输入已保留"; free(s); return; }
-        if (strlen(t2) >= sizeof(t->命令排队[0])) { t->队列提示 = "命令过长，输入已保留"; free(s); return; }
+        if (t->命令排队数 >= 4) { t->队列提示 = "命令队列已满，输入已保留"; free(s); 重绘(t); return; }
+        if (strlen(t2) >= sizeof(t->命令排队[0])) { t->队列提示 = "命令过长，输入已保留"; free(s); 重绘(t); return; }
     } else if (*t2) {
-        if (t->排队数 >= 8) { t->队列提示 = "插话队列已满，输入已保留"; free(s); return; }
+        if (t->排队数 >= 8) { t->队列提示 = "插话队列已满，输入已保留"; free(s); 重绘(t); return; }
     }
 
     t->队列提示 = NULL;
     t->input[0] = '\0';
     t->input_len = 0;
+    t->input_pos = 0;
     t->待发至 = 0;
 
     if (is_cmd) {
@@ -2143,7 +2399,7 @@ static void 冲刷插话(TUI *t) {
 }
 
 char *ui_take_interjection(void *ud) {
-    TUI *t = ud ? (TUI *)ud : g_tui;
+    TUI *t = 取TUI(ud);
     if (!t || ui_exit_signal) return NULL;
 
     /* 8.4.43：这里不再强行把没打完的半截话入队。
@@ -2157,7 +2413,7 @@ char *ui_take_interjection(void *ud) {
 }
 
 void ui_on_content(const char *frag, void *ud) {
-    TUI *t = ud ? (TUI *)ud : g_tui;
+    TUI *t = 取TUI(ud);
     if (!t || !frag) return;
 
     if (t->thinking_on) ui_on_thinking_done(t);  /* 回复一到，思考就收起来 */
@@ -2191,7 +2447,7 @@ void ui_on_content(const char *frag, void *ud) {
 }
 
 void ui_on_thinking(const char *frag, void *ud) {
-    TUI *t = ud ? (TUI *)ud : g_tui;
+    TUI *t = 取TUI(ud);
     if (!t || !frag) return;
 
     t->tool_running = 0;
@@ -2220,7 +2476,7 @@ void ui_on_thinking(const char *frag, void *ud) {
 }
 
 void ui_on_thinking_done(void *ud) {
-    TUI *t = ud ? (TUI *)ud : g_tui;
+    TUI *t = 取TUI(ud);
     if (!t) return;
 
     int 画过 = (t->思考起始行 >= 0 && t->思考块行数 > 0);
@@ -2243,7 +2499,7 @@ void ui_on_thinking_done(void *ud) {
 }
 
 void ui_on_tool(const char *name, const char *summary, void *ud) {
-    TUI *t = ud ? (TUI *)ud : g_tui;
+    TUI *t = 取TUI(ud);
     if (!t) return;
 
     折叠思考(t);
@@ -2265,7 +2521,7 @@ void ui_on_tool(const char *name, const char *summary, void *ud) {
 }
 
 void ui_on_tool_result(const char *name, const char *result, void *ud) {
-    TUI *t = ud ? (TUI *)ud : g_tui;
+    TUI *t = 取TUI(ud);
     if (!t || !result) return;
     (void)name;
 
@@ -2277,7 +2533,7 @@ void ui_on_tool_result(const char *name, const char *result, void *ud) {
 }
 
 int ui_confirm(const char *name, const char *detail, void *ud) {
-    TUI *t = ud ? (TUI *)ud : g_tui;
+    TUI *t = 取TUI(ud);
     if (!t) return 0;
 
     if (ui_exit_signal) return 0;
@@ -2340,7 +2596,8 @@ static void 显示历史(TUI *t) {
         return;
     }
 
-    t->会话条数 = n > 15 ? 15 : n;
+    t->会话条数 = n > t->theme.会话条数 ? t->theme.会话条数 : n;
+    if (t->会话条数 > 会话上限) t->会话条数 = 会话上限;
     t->会话选中 = 0;
     for (int i = 0; i < t->会话条数; i++) {
         cJSON *it = cJSON_GetArrayItem(list, i);
@@ -2357,7 +2614,7 @@ static void 显示历史(TUI *t) {
     cJSON_Delete(list);
 
     t->选会话 = 1;
-    snprintf(t->state, sizeof(t->state), "选择会话 · Enter 打开 · Esc 取消");
+    snprintf(t->state, sizeof(t->state), "Enter 打开 · d 删除 · Esc 取消");
 }
 
 static void 清空会话界面(TUI *t) {
@@ -2379,6 +2636,7 @@ static void 清空会话界面(TUI *t) {
     t->live_on = t->live_start = t->thinking_on = t->思考块行数 = 0;
     t->思考起始行 = -1;
     t->input_len = 0;
+    t->input_pos = 0;
     t->input[0] = t->上一消息作者[0] = t->上次正文作者[0] = '\0';
     t->上次正文哈希 = 0;
     t->上次正文时间 = 0;
@@ -2456,7 +2714,8 @@ static void 打开会话(TUI *t, const char *arg) {
     int n = cJSON_GetArraySize(list);
     if (n == 0) { 加折行(t, "", "系统: 还没有历史会话", COL_SYS); cJSON_Delete(list); return; }
     int 序号 = atoi(arg);
-    int 上限 = n > 15 ? 15 : n;
+    int 上限 = n > t->theme.会话条数 ? t->theme.会话条数 : n;
+    if (上限 > 会话上限) 上限 = 会话上限;
     if (序号 < 1 || 序号 > 上限) {
         加折行(t, "", "系统: 用法 /open 1  （序号从 1 开始）", COL_SYS);
         cJSON_Delete(list);
@@ -2565,6 +2824,121 @@ static void 校验指标项(TUI *t) {
     sb_free(&未知);
 }
 
+/* 9.1.6 /del N —— 删掉第 N 个历史会话（编号跟 /history 列表一致） */
+static void 命令_删会话(TUI *t, const char *arg) {
+    cJSON *list = memory_list_sessions(t->cfg);
+    int n = cJSON_GetArraySize(list);
+    if (n == 0) { 加折行(t, "", "系统: 还没有历史会话", COL_SYS); cJSON_Delete(list); return; }
+
+    int 序号 = atoi(arg);
+    int 上限 = n > t->theme.会话条数 ? t->theme.会话条数 : n;
+    if (上限 > 会话上限) 上限 = 会话上限;
+    if (序号 < 1 || 序号 > 上限) {
+        加折行(t, "", "系统: 用法 /del 1  （序号看 /history，从 1 开始）", COL_SYS);
+        cJSON_Delete(list);
+        return;
+    }
+
+    cJSON *it = cJSON_GetArrayItem(list, 序号 - 1);
+    cJSON *sid = cJSON_GetObjectItem(it, "sid");
+    char id[80] = {0};
+    if (cJSON_IsString(sid)) snprintf(id, sizeof(id), "%s", sid->valuestring);
+    cJSON_Delete(list);
+    if (!id[0]) { 加折行(t, "", "系统: 这一条没有会话 ID，没删", COL_SYS); return; }
+
+    if (memory_delete_session(t->cfg, id) != 0) {
+        char buf[256];
+        snprintf(buf, sizeof(buf), "系统: 删除失败 %s", id);
+        加折行(t, "", buf, COL_SYS);
+        return;
+    }
+    /* 删的正好是当前开着的这条：换个新会话，别继续挂在已经不存在的文件上 */
+    if (!strcmp(t->sess->sid, id)) {
+        session_reset(t->sess);
+        清空会话界面(t);
+    }
+    char buf[256];
+    snprintf(buf, sizeof(buf), "系统: 已删除会话 %s", id);
+    加折行(t, "", buf, COL_SYS);
+}
+
+/* 9.1.6 /retry —— 把最后一条用户消息取出来重新发一遍 */
+static void 命令_重试(TUI *t) {
+    char *上一条 = session_take_last_user(t->sess);
+    if (!上一条 || !*上一条) {
+        free(上一条);
+        加折行(t, "", "系统: 没有可以重发的消息", COL_SYS);
+        return;
+    }
+
+    消息分隔(t, "你");
+    加折行(t, "你: ", 上一条, COL_USER);
+    开始请求(t);
+    int rc = session_send(t->sess, 上一条);
+    free(上一条);
+    t->busy = 0;
+    t->tool_running = 0;
+    ui_on_thinking_done(t);
+    t->请求开始 = 0;
+    载入主题(t);
+    snprintf(t->state, sizeof(t->state), "%s", rc == 0 ? t->theme.就绪文案 : "出错");
+    重绘(t);
+}
+
+/* /plan：目标模式（只读理解 → 出方案 → 停） */
+static void 命令_plan(TUI *t, const char *arg) {
+    if (!arg[0]) {
+        加折行(t, "", "系统: 用法 /plan <目标>，例：/plan 看看 03-临时 有什么能删", COL_SYS);
+        重绘(t);
+        return;
+    }
+    char 目录[MAX_PATH_LEN];
+    config_dir(t->cfg, 目录, sizeof(目录));
+    char *模板路径 = path_join(目录, "plan.md");
+    char *模板 = 模板路径 ? read_file(模板路径, NULL) : NULL;
+    free(模板路径);
+
+    static const char 兜底[] =
+        "用户带了 /plan 前缀，后面那句话就是目标。先只读理解，再给方案。\n"
+        "严禁改文件、严禁打包、严禁安装、严禁动真机。\n"
+        "工具只有 读文件/列目录/搜内容/取网页/只读命令。\n"
+        "\n目标：{{目标}}\n"
+        "\n要求：\n"
+        "1. 先用最少的命令把现状查清，一条命令能查完的不要拆成三条。\n"
+        "2. 输出 3~5 步方案。每步写清：涉及哪个文件（带行号）、怎么改、怎么验证、失败停在哪。\n"
+        "3. 最后写回滚：改哪个文件就先备份哪个。\n"
+        "4. 全程 5~10 轮内结束。查不到的直说「查不到」，不要猜。\n"
+        "5. 说完就停，不要自己动手，等我下明确的执行指令。\n";
+
+    char *提示词 = str_replace_all(模板 ? 模板 : 兜底, "{{目标}}", arg);
+    free(模板);
+    if (!提示词) {
+        加折行(t, "", "系统: 拼提示词失败，/plan 未执行", COL_SYS);
+        重绘(t);
+        return;
+    }
+
+    消息分隔(t, "你");
+    char 抬头[1100];
+    snprintf(抬头, sizeof(抬头), "/plan %s", arg);
+    加折行(t, "你: ", 抬头, COL_USER);
+    加折行(t, "", "系统: 只读模式，只能读不能写；出方案就停", COL_SYS);
+
+    开始请求(t);
+    core_set_readonly(1);
+    int rc = session_send(t->sess, 提示词);
+    core_set_readonly(0);
+    free(提示词);
+    t->busy = 0;
+    t->tool_running = 0;
+    ui_on_thinking_done(t);
+    t->请求开始 = 0;
+    载入主题(t);
+    snprintf(t->state, sizeof(t->state), "%s", rc == 0 ? t->theme.就绪文案 : "出错");
+    重绘(t);
+    return;
+}
+
 static void 处理命令(TUI *t, const char *input) {
     char name[64], arg[1024];
     if (!commands_parse(input, name, sizeof(name), arg, sizeof(arg))) return;
@@ -2614,58 +2988,7 @@ static void 处理命令(TUI *t, const char *input) {
      * 用户在命令后面跟的目标（/plan 看看 03-临时）会被丢掉。
      * 这里取 arg，把目标拼进提示词，整轮开只读开关，回来立刻关掉。
      */
-    if (!strcmp(action, "plan")) {
-        if (!arg[0]) {
-            加折行(t, "", "系统: 用法 /plan <目标>，例：/plan 看看 03-临时 有什么能删", COL_SYS);
-            重绘(t);
-            return;
-        }
-        char 目录[MAX_PATH_LEN];
-        config_dir(t->cfg, 目录, sizeof(目录));
-        char *模板路径 = path_join(目录, "plan.md");
-        char *模板 = 模板路径 ? read_file(模板路径, NULL) : NULL;
-        free(模板路径);
-
-        static const char 兜底[] =
-            "用户带了 /plan 前缀，后面那句话就是目标。先只读理解，再给方案。\n"
-            "严禁改文件、严禁打包、严禁安装、严禁动真机。\n"
-            "工具只有 读文件/列目录/搜内容/取网页/只读命令。\n"
-            "\n目标：{{目标}}\n"
-            "\n要求：\n"
-            "1. 先用最少的命令把现状查清，一条命令能查完的不要拆成三条。\n"
-            "2. 输出 3~5 步方案。每步写清：涉及哪个文件（带行号）、怎么改、怎么验证、失败停在哪。\n"
-            "3. 最后写回滚：改哪个文件就先备份哪个。\n"
-            "4. 全程 5~10 轮内结束。查不到的直说「查不到」，不要猜。\n"
-            "5. 说完就停，不要自己动手，等我下明确的执行指令。\n";
-
-        char *提示词 = str_replace_all(模板 ? 模板 : 兜底, "{{目标}}", arg);
-        free(模板);
-        if (!提示词) {
-            加折行(t, "", "系统: 拼提示词失败，/plan 未执行", COL_SYS);
-            重绘(t);
-            return;
-        }
-
-        消息分隔(t, "你");
-        char 抬头[1100];
-        snprintf(抬头, sizeof(抬头), "/plan %s", arg);
-        加折行(t, "你: ", 抬头, COL_USER);
-        加折行(t, "", "系统: 只读模式，只能读不能写；出方案就停", COL_SYS);
-
-        开始请求(t);
-        core_set_readonly(1);
-        int rc = session_send(t->sess, 提示词);
-        core_set_readonly(0);
-        free(提示词);
-        t->busy = 0;
-        t->tool_running = 0;
-        ui_on_thinking_done(t);
-        t->请求开始 = 0;
-        载入主题(t);
-        snprintf(t->state, sizeof(t->state), "%s", rc == 0 ? t->theme.就绪文案 : "出错");
-        重绘(t);
-        return;
-    }
+    if (!strcmp(action, "plan")) { 命令_plan(t, arg); return; }
 
     if (!strcmp(action, "help")) {
         char *h = commands_help_text();
@@ -2678,6 +3001,10 @@ static void 处理命令(TUI *t, const char *input) {
         } else {
             加折行(t, "", "系统: 新建会话失败，已保留当前会话", COL_SYS);
         }
+    } else if (!strcmp(action, "delete")) {
+        命令_删会话(t, arg);
+    } else if (!strcmp(action, "retry")) {
+        命令_重试(t);
     } else if (!strcmp(action, "history")) {
         显示历史(t);
     } else if (!strcmp(action, "open")) {
@@ -2776,16 +3103,24 @@ static int 读一个字符(char *out, int maxlen) {
 
     if (c < 0x80) { out[0] = (char)c; out[1] = '\0'; return 1; }
 
-    int len = utf8_char_len(c);
-    if (len < 2 || len > 4) len = 1;
-    out[0] = (char)c;
-    int got = 1;
-    while (got < len && got < maxlen - 1) {
-        if (wait_for_input(100) <= 0 || read(STDIN_FILENO, &out[got], 1) != 1) break;
-        got++;
+    /* 9.1.5：多字节字符不再靠 100ms 超时猜，按字节数攒够才交出去 */
+    unsigned char 首 = c;
+    for (;;) {
+        int m = 拼utf8(首, out);
+        if (m > 0) {
+            if (m >= maxlen) m = maxlen - 1;
+            out[m] = '\0';
+            return m;
+        }
+        if (wait_for_input(300) <= 0) {   /* 半截的丢掉，别留在缓冲里 */
+            拼字复位();
+            out[0] = '\0';
+            return 0;
+        }
+        ssize_t r;
+        do { r = read(STDIN_FILENO, &首, 1); } while (r < 0 && errno == EINTR && !ui_exit_signal);
+        if (r <= 0) { 拼字复位(); return 0; }
     }
-    out[got] = '\0';
-    return got;
 }
 
 /* ============================================================
@@ -2800,6 +3135,7 @@ void ui_init(UI *ui, Config *cfg, Session *sess) {
     t->sess = sess;
     t->scroll = 0;
     t->input_len = 0;
+    t->input_pos = 0;
     t->input[0] = '\0';
     snprintf(t->state, sizeof(t->state), "就绪");
     t->思考起始行 = -1;
@@ -2820,9 +3156,21 @@ static void 追加输入(TUI *t, const char *s, size_t n) {
         重绘(t);
         return;
     }
-    memcpy(t->input + t->input_len, s, n);
-    t->input_len += (int)n;
-    t->input[t->input_len] = '\0';
+    /* 9.1.5 兜底闸：非法 UTF-8 字节一律丢掉，既不显示也不发出去 */
+    {
+        char 干净[8192];
+        size_t 留 = 只留合法utf8(s, n, 干净);
+        if (留 == 0) return;
+        /* 9.1.6：插在光标位置，不是永远追加到末尾 */
+        if (t->input_pos < 0) t->input_pos = 0;
+        if (t->input_pos > t->input_len) t->input_pos = t->input_len;
+        int 尾 = t->input_len - t->input_pos;
+        memmove(t->input + t->input_pos + 留, t->input + t->input_pos, (size_t)尾 + 1);
+        memcpy(t->input + t->input_pos, 干净, 留);
+        t->input_len += (int)留;
+        t->input_pos += (int)留;
+        t->input[t->input_len] = '\0';
+    }
     if (t->待发至 > 0) {
         t->待发至 = 现在秒2() + 1.0;   /* 还在继续说，把发送往后推 */
         snprintf(t->state, sizeof(t->state), "继续说… 停 1 秒自动发送");
@@ -2846,10 +3194,13 @@ static void 提交输入_内(TUI *t, int 自动续) {
     t->队列提示 = NULL;
     t->input[0] = '\0';
     t->input_len = 0;
+    t->input_pos = 0;
     t->scroll = 0;
 
     char *str = str_trim_inplace(input);
     if (!*str) { free(input); 重绘(t); return; }
+
+    if (!自动续) 压输入历史(t, str);
 
     日志加(t, "\n──────── 你 ────────\n");
     日志加(t, str);
@@ -2883,6 +3234,307 @@ static void 提交输入_内(TUI *t, int 自动续) {
     else snprintf(t->state, sizeof(t->state), "出错");
     重绘(t);
     free(input);
+}
+
+/* 处理一个按键；返回 1 = 退出（原来那句 break） */
+static int 处理按键(TUI *t, const char *ch, int n) {
+    /* 会话选择器优先吃掉按键 */
+    if (t->选会话) {
+        if (n == 1 && (ch[0] == '\r' || ch[0] == '\n')) {
+            if (t->会话条数 > 0) {
+                char id[80];
+                snprintf(id, sizeof(id), "%s", t->会话sid[t->会话选中]);
+                t->选会话 = 0;
+                打开会话ID(t, id);
+            }
+            重绘(t);
+            return 0;
+        }
+        if (n == 1 && ch[0] == 0x1b) {
+            t->选会话 = 0;
+            snprintf(t->state, sizeof(t->state), "就绪");
+            重绘(t);
+            return 0;
+        }
+        if (n == 1 && ch[0] == 0x03) { t->退出 = 1; return 1; }
+        /* 9.1.6：d = 删掉当前选中的那条会话（列表里编号看得见，不再问一遍） */
+        if (n == 1 && (ch[0] == 'd' || ch[0] == 'D')) {
+            if (t->会话条数 > 0 && t->会话sid[t->会话选中][0]) {
+                char 名[80];
+                snprintf(名, sizeof(名), "%s", t->会话sid[t->会话选中]);
+                if (memory_delete_session(t->cfg, 名) == 0) {
+                    /* 当前这条如果正开着，会话对象已经没了，别继续挂在上面 */
+                    if (!strcmp(t->sess->sid, 名)) session_reset(t->sess);
+                    snprintf(t->state, sizeof(t->state), "已删除会话 %s", 名);
+                    显示历史(t);
+                } else {
+                    snprintf(t->state, sizeof(t->state), "删除失败：%s", 名);
+                    重绘(t);
+                }
+            }
+            return 0;
+        }
+        if (n >= 3 && ch[0] == 0x1b && ch[1] == '[') {
+            const char *k = ch + 2;
+            if (!strcmp(k, "A") && t->会话选中 > 0) t->会话选中--;
+            else if (!strcmp(k, "B") && t->会话选中 + 1 < t->会话条数) t->会话选中++;
+            重绘(t);
+            return 0;
+        }
+        return 0;
+    }
+
+    if (n == 1 && ch[0] == 0x03) { t->退出 = 1; return 1; }
+
+    if (n == 1 && ch[0] == 0x1b) {
+        /* 正在等自动发送：ESC 只取消等待，内容还在输入框里 */
+        if (t->待发至 > 0) {
+            t->待发至 = 0;
+            snprintf(t->state, sizeof(t->state), "已取消自动发送，内容还在输入框");
+            重绘(t);
+            return 0;
+        }
+        /* 正在数据视图：ESC 只返回对话，不打断请求 */
+        if (t->看日志) {
+            t->看日志 = 0;
+            重绘(t);
+            return 0;
+        }
+        g_llm_abort = 1;
+        snprintf(t->state, sizeof(t->state), "已中断");
+        重绘(t);
+        return 0;
+    }
+
+    /*
+     * 括号粘贴：ESC[200~ …… ESC[201~ 之间的内容全部当正文，
+     * 里面的回车换行只换成空格，绝不提交。
+     * 这样粘一大段带换行的文字就是“一次输入一条消息”。
+     */
+    if (n >= 6 && ch[0] == 0x1b && ch[1] == '[' && !strncmp(ch + 2, "200~", 4)) {
+        int 越界 = 0;
+        for (;;) {
+            unsigned char c = 0;
+            ssize_t r;
+            do { r = read(STDIN_FILENO, &c, 1); } while (r < 0 && errno == EINTR);
+            if (r <= 0) break;
+            if (c == 0x1b) {
+                /* 可能是结束标记 ESC[201~ */
+                unsigned char tail[5];
+                int m = 0;
+                while (m < 5) {
+                    fd_set fds;
+                    struct timeval tv = {0, 20000};
+                    FD_ZERO(&fds);
+                    FD_SET(STDIN_FILENO, &fds);
+                    if (select(STDIN_FILENO + 1, &fds, NULL, NULL, &tv) <= 0) break;
+                    if (read(STDIN_FILENO, &tail[m], 1) != 1) break;
+                    m++;
+                }
+                if (m == 5 && tail[0] == '[' && !strncmp((char *)tail + 1, "201~", 4)) break;
+                /* 不是结束符：把 ESC 和后续字节当正文 */
+                追加输入(t, " ", 1);
+                for (int i = 0; i < m; i++) 追加输入(t, (char *)&tail[i], 1);
+                continue;
+            }
+            if (c == '\r' || c == '\n') {
+                /* CRLF 只算一个换行，别变成空两行 */
+                static int 上个是回车 = 0;
+                if (c == '\n' && 上个是回车) { 上个是回车 = 0; continue; }
+                上个是回车 = (c == '\r');
+                追加输入(t, "\n", 1);
+                continue;
+            }
+            if (c == '\t') { 追加输入(t, "\t", 1); continue; }
+            if (c < 0x20) continue;
+            {
+                /* 9.1.5：粘贴也按字符攒够再入缓冲，不留半截汉字 */
+                char 一个[8] = {0};
+                if (c < 0x80) { 拼字复位(); 一个[0] = (char)c; 一个[1] = '\0'; }
+                else if (拼utf8(c, 一个) <= 0) continue;
+                追加输入(t, 一个, strlen(一个));
+            }
+            if (t->input_len >= (int)sizeof(t->input) - 2) { 越界 = 1; break; }
+        }
+        snprintf(t->state, sizeof(t->state), "%s",
+                 越界 ? "粘贴内容太长，已截到 8K" : t->theme.就绪文案);
+        重绘(t);
+        return 0;
+    }
+
+    if (n >= 3 && ch[0] == 0x1b && ch[1] == '[') {
+        const char *k = ch + 2;
+        /* 9.1.6 光标：ESC[D=← / ESC[C=→ */
+        if (!strcmp(k, "D")) {
+            if (t->input_pos > 0) t->input_pos = 前一字符起(t, t->input_pos);
+            重绘输入(t);
+            return 0;
+        } else if (!strcmp(k, "C")) {
+            if (t->input_pos < t->input_len) t->input_pos = 后一字符末(t, t->input_pos);
+            重绘输入(t);
+            return 0;
+        }
+        if (!strcmp(k, "A")) {
+            /* 9.1.9：↑↓ 只滚对话，不再调输入历史（Termux 在 alt screen 里
+               手指一抹就是几十个 ESC[A，会把以前说过的话灌进输入框再发出去）。
+               调历史改到 Ctrl+P / Ctrl+N。 */
+            if (t->看日志) {
+                t->日志滚动++;
+                if (t->日志滚动 > t->日志行数) t->日志滚动 = t->日志行数;
+            } else if (t->scroll < t->line_count) t->scroll++;
+            重绘(t);
+        } else if (!strcmp(k, "B")) {
+            if (t->看日志) {
+                t->日志滚动--;
+                if (t->日志滚动 < 0) t->日志滚动 = 0;
+            } else if (t->scroll > 0) t->scroll--;
+            重绘(t);
+        } else if (!strcmp(k, "5~")) {
+            if (t->看日志) {
+                t->日志滚动 += t->chat_h > 1 ? t->chat_h - 1 : 1;
+                if (t->日志滚动 > t->日志行数) t->日志滚动 = t->日志行数;
+            } else {
+                t->scroll += t->chat_h > 1 ? t->chat_h - 1 : 1;
+                if (t->scroll > t->line_count) t->scroll = t->line_count;
+            }
+            重绘(t);
+        } else if (!strcmp(k, "6~")) {
+            if (t->看日志) {
+                t->日志滚动 -= t->chat_h > 1 ? t->chat_h - 1 : 1;
+                if (t->日志滚动 < 0) t->日志滚动 = 0;
+            } else {
+                t->scroll -= t->chat_h > 1 ? t->chat_h - 1 : 1;
+                if (t->scroll < 0) t->scroll = 0;
+            }
+            重绘(t);
+        } else if (!strcmp(k, "H")) {
+            t->scroll = t->line_count;
+            重绘(t);
+        } else if (!strcmp(k, "F")) {
+            t->scroll = 0;
+            重绘(t);
+        }
+        return 0;
+    }
+
+    if (n == 1 && ch[0] == '\t') {
+        切换视图(t);
+        return 0;
+    }
+
+
+    /* 9.1.9：Ctrl+P / Ctrl+N 调输入历史（readline 传统键位），替掉原来的 ↑↓ */
+    if (n == 1 && (ch[0] == 0x10 || ch[0] == 0x0e)) {
+        if (ch[0] == 0x10) 翻输入历史(t, -1);
+        else 翻输入历史(t, +1);
+        return 0;
+    }
+
+    /* 9.1.6 行编辑：Ctrl+A 行首 / Ctrl+E 行尾 / Ctrl+U 清空 / Ctrl+W 删前一个词 */
+    if (n == 1 && (ch[0] == 0x01 || ch[0] == 0x05 || ch[0] == 0x15 || ch[0] == 0x17)) {
+        if (ch[0] == 0x01) t->input_pos = 0;
+        else if (ch[0] == 0x05) t->input_pos = t->input_len;
+        else if (ch[0] == 0x15) {
+            t->input[0] = '\0';
+            t->input_len = 0;
+            t->input_pos = 0;
+        } else 删前一词(t);
+        重绘输入(t);
+        return 0;
+    }
+
+    if (n == 1 && ch[0] == '\r') {
+        if (t->input_len == 0) return 0;
+
+        /* 斜杠命令不用等，立刻交给程序 */
+        if (t->input[0] == '/' && commands_is_command(t->input)) {
+            提交输入(t);
+            return 0;
+        }
+
+        /* 8.4.43：回车就是“发这条”。紧跟着还有字节 = 一整块
+           粘贴/语音，回车只当正文换行，整块收完再一次发出去。 */
+        if (紧接还有字节(40)) {
+            追加输入(t, "\n", 1);
+            return 0;
+        }
+        提交输入(t);
+        return 0;
+
+    }
+
+    /*
+     * 换行符不提交：语音输入/软键盘粘贴常带 LF，
+     * 旧版把每个 LF 都当回车，一段长话就被拆成好几条消息。
+     * 这里当正文里的空格收下，等用户真正按回车再整条提交。
+     */
+    if (n == 1 && ch[0] == '\n') {
+        追加输入(t, " ", 1);
+        return 0;
+    }
+
+
+    if (n == 1 && (ch[0] == 0x7f || ch[0] == 0x08)) {
+        /* 9.1.6：删光标前那个字符，不是末尾 */
+        if (t->input_pos > 0) {
+            删光标前一字符(t);
+            重绘(t);
+        }
+        return 0;
+    }
+
+    if (n >= 1 && (unsigned char)ch[0] >= 0x20) {
+        追加输入(t, ch, (size_t)n);
+        return 0;
+    }
+    return 0;
+}
+
+/* 读 ~/.mxy/inbox 的外部输入；返回 1 = 这一轮已处理完（原来那句 continue） */
+static int 收外部输入(TUI *t) {
+    if (g_inbox_fd >= 0) {
+        /*
+         * inbox 按「单槽」处理：一次只发最新一条，旧的直接丢掉。
+         *
+         * 以前是把缓冲区里读到的每一行都挨个送去跑一轮。
+         * FIFO 会缓存所有写入，脚本一旦连写 7 个「继续」，
+         * 内核就跑 7 轮 —— 用户看到的就是「AI 自己无限回话」。
+         */
+        char 缓冲[8192];
+        ssize_t 读 = read(g_inbox_fd, 缓冲, sizeof(缓冲) - 1);
+        if (读 <= 0 && !(读 < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) {
+            /* EOF / EIO / 坏 fd：立刻重开，别继续用一条死掉的通道 */
+            入站打开();
+        } else if (读 > 0) {
+            缓冲[读] = '\0';
+
+            char 最新[4096];
+            最新[0] = '\0';
+            int 丢弃 = 0;
+            char *save = NULL;
+            for (char *行 = strtok_r(缓冲, "\n", &save); 行;
+                 行 = strtok_r(NULL, "\n", &save)) {
+                char *文 = str_trim_inplace(行);
+                if (!*文) continue;
+                if (最新[0]) 丢弃++;
+                snprintf(最新, sizeof(最新), "%s", 文);
+            }
+
+            /* 和上一条完全一样就不重复跑（防同一个脚本连写同一句） */
+            if (最新[0] && strcmp(最新, t->上次inbox) != 0) {
+                snprintf(t->上次inbox, sizeof(t->上次inbox), "%s", 最新);
+                if (丢弃 > 0)
+                    snprintf(t->state, sizeof(t->state), "外部输入 %d 条，只取最新", 丢弃 + 1);
+                snprintf(t->input, sizeof(t->input), "%s", 最新);
+                t->input_len = (int)strlen(t->input);
+                t->input_pos = t->input_len;
+                提交输入(t);
+                return 1;
+            }
+            return 1;
+        }
+    }
+    return 0;
 }
 
 int ui_run(UI *ui) {
@@ -2940,7 +3592,7 @@ int ui_run(UI *ui) {
     char head[512];
     snprintf(head, sizeof(head), "MXY %s · 工作区 %s", MXY_VERSION, t->cfg->workspace);
     加折行(t, "", head, COL_SYS);
-    加折行(t, "", "输入 /help 看命令 · PgUp/PgDn 翻页 · Tab 切数据视图 · 思考中可直接打字插话 · Esc 中断 · Ctrl+C 退出", COL_SYS);
+    加折行(t, "", "输入 /help 看命令 · PgUp/PgDn 翻页 · Ctrl+P 调上一条输入 · Tab 切数据视图 · 思考中可直接打字插话 · Esc 中断 · Ctrl+C 退出", COL_SYS);
 
     重绘(t);
 
@@ -3001,47 +3653,7 @@ int ui_run(UI *ui) {
         }
         if (s > 0) {
             /* 先看是不是外部通过 ~/.mxy/inbox 送进来的话 */
-            if (g_inbox_fd >= 0) {
-                /*
-                 * inbox 按「单槽」处理：一次只发最新一条，旧的直接丢掉。
-                 *
-                 * 以前是把缓冲区里读到的每一行都挨个送去跑一轮。
-                 * FIFO 会缓存所有写入，脚本一旦连写 7 个「继续」，
-                 * 内核就跑 7 轮 —— 用户看到的就是「AI 自己无限回话」。
-                 */
-                char 缓冲[8192];
-                ssize_t 读 = read(g_inbox_fd, 缓冲, sizeof(缓冲) - 1);
-                if (读 <= 0 && !(读 < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) {
-                    /* EOF / EIO / 坏 fd：立刻重开，别继续用一条死掉的通道 */
-                    入站打开();
-                } else if (读 > 0) {
-                    缓冲[读] = '\0';
-
-                    char 最新[4096];
-                    最新[0] = '\0';
-                    int 丢弃 = 0;
-                    char *save = NULL;
-                    for (char *行 = strtok_r(缓冲, "\n", &save); 行;
-                         行 = strtok_r(NULL, "\n", &save)) {
-                        char *文 = str_trim_inplace(行);
-                        if (!*文) continue;
-                        if (最新[0]) 丢弃++;
-                        snprintf(最新, sizeof(最新), "%s", 文);
-                    }
-
-                    /* 和上一条完全一样就不重复跑（防同一个脚本连写同一句） */
-                    if (最新[0] && strcmp(最新, t->上次inbox) != 0) {
-                        snprintf(t->上次inbox, sizeof(t->上次inbox), "%s", 最新);
-                        if (丢弃 > 0)
-                            snprintf(t->state, sizeof(t->state), "外部输入 %d 条，只取最新", 丢弃 + 1);
-                        snprintf(t->input, sizeof(t->input), "%s", 最新);
-                        t->input_len = (int)strlen(t->input);
-                        提交输入(t);
-                        continue;
-                    }
-                    continue;
-                }
-            }
+            if (收外部输入(t)) continue;
             /*
              * 关键：poll 说“有事”，可能只是 inbox 有数据。
              * 这时如果直接去读键盘，read(STDIN) 会永远阻塞，整个界面就卡死了。
@@ -3063,201 +3675,7 @@ int ui_run(UI *ui) {
         int n = 读一个字符(ch, sizeof(ch));
         if (n <= 0) break;
 
-        /* 会话选择器优先吃掉按键 */
-        if (t->选会话) {
-            if (n == 1 && (ch[0] == '\r' || ch[0] == '\n')) {
-                if (t->会话条数 > 0) {
-                    char id[80];
-                    snprintf(id, sizeof(id), "%s", t->会话sid[t->会话选中]);
-                    t->选会话 = 0;
-                    打开会话ID(t, id);
-                }
-                重绘(t);
-                continue;
-            }
-            if (n == 1 && ch[0] == 0x1b) {
-                t->选会话 = 0;
-                snprintf(t->state, sizeof(t->state), "就绪");
-                重绘(t);
-                continue;
-            }
-            if (n == 1 && ch[0] == 0x03) { t->退出 = 1; break; }
-            if (n >= 3 && ch[0] == 0x1b && ch[1] == '[') {
-                const char *k = ch + 2;
-                if (!strcmp(k, "A") && t->会话选中 > 0) t->会话选中--;
-                else if (!strcmp(k, "B") && t->会话选中 + 1 < t->会话条数) t->会话选中++;
-                重绘(t);
-                continue;
-            }
-            continue;
-        }
-
-        if (n == 1 && ch[0] == 0x03) { t->退出 = 1; break; }
-
-        if (n == 1 && ch[0] == 0x1b) {
-            /* 正在等自动发送：ESC 只取消等待，内容还在输入框里 */
-            if (t->待发至 > 0) {
-                t->待发至 = 0;
-                snprintf(t->state, sizeof(t->state), "已取消自动发送，内容还在输入框");
-                重绘(t);
-                continue;
-            }
-            /* 正在数据视图：ESC 只返回对话，不打断请求 */
-            if (t->看日志) {
-                t->看日志 = 0;
-                重绘(t);
-                continue;
-            }
-            g_llm_abort = 1;
-            snprintf(t->state, sizeof(t->state), "已中断");
-            重绘(t);
-            continue;
-        }
-
-        /*
-         * 括号粘贴：ESC[200~ …… ESC[201~ 之间的内容全部当正文，
-         * 里面的回车换行只换成空格，绝不提交。
-         * 这样粘一大段带换行的文字就是“一次输入一条消息”。
-         */
-        if (n >= 6 && ch[0] == 0x1b && ch[1] == '[' && !strncmp(ch + 2, "200~", 4)) {
-            int 越界 = 0;
-            for (;;) {
-                unsigned char c = 0;
-                ssize_t r;
-                do { r = read(STDIN_FILENO, &c, 1); } while (r < 0 && errno == EINTR);
-                if (r <= 0) break;
-                if (c == 0x1b) {
-                    /* 可能是结束标记 ESC[201~ */
-                    unsigned char tail[5];
-                    int m = 0;
-                    while (m < 5) {
-                        fd_set fds;
-                        struct timeval tv = {0, 20000};
-                        FD_ZERO(&fds);
-                        FD_SET(STDIN_FILENO, &fds);
-                        if (select(STDIN_FILENO + 1, &fds, NULL, NULL, &tv) <= 0) break;
-                        if (read(STDIN_FILENO, &tail[m], 1) != 1) break;
-                        m++;
-                    }
-                    if (m == 5 && tail[0] == '[' && !strncmp((char *)tail + 1, "201~", 4)) break;
-                    /* 不是结束符：把 ESC 和后续字节当正文 */
-                    追加输入(t, " ", 1);
-                    for (int i = 0; i < m; i++) 追加输入(t, (char *)&tail[i], 1);
-                    continue;
-                }
-                if (c == '\r' || c == '\n') {
-                    /* CRLF 只算一个换行，别变成空两行 */
-                    static int 上个是回车 = 0;
-                    if (c == '\n' && 上个是回车) { 上个是回车 = 0; continue; }
-                    上个是回车 = (c == '\r');
-                    追加输入(t, "\n", 1);
-                    continue;
-                }
-                if (c == '\t') { 追加输入(t, "\t", 1); continue; }
-                if (c < 0x20) continue;
-                追加输入(t, (char *)&c, 1);
-                if (t->input_len >= (int)sizeof(t->input) - 2) { 越界 = 1; break; }
-            }
-            snprintf(t->state, sizeof(t->state), "%s",
-                     越界 ? "粘贴内容太长，已截到 8K" : t->theme.就绪文案);
-            重绘(t);
-            continue;
-        }
-
-        if (n >= 3 && ch[0] == 0x1b && ch[1] == '[') {
-            const char *k = ch + 2;
-            if (!strcmp(k, "A")) {
-                if (t->看日志) {
-                    t->日志滚动++;
-                    if (t->日志滚动 > t->日志行数) t->日志滚动 = t->日志行数;
-                } else if (t->scroll < t->line_count) t->scroll++;
-                重绘(t);
-            } else if (!strcmp(k, "B")) {
-                if (t->看日志) {
-                    t->日志滚动--;
-                    if (t->日志滚动 < 0) t->日志滚动 = 0;
-                } else if (t->scroll > 0) t->scroll--;
-                重绘(t);
-            } else if (!strcmp(k, "5~")) {
-                if (t->看日志) {
-                    t->日志滚动 += t->chat_h > 1 ? t->chat_h - 1 : 1;
-                    if (t->日志滚动 > t->日志行数) t->日志滚动 = t->日志行数;
-                } else {
-                    t->scroll += t->chat_h > 1 ? t->chat_h - 1 : 1;
-                    if (t->scroll > t->line_count) t->scroll = t->line_count;
-                }
-                重绘(t);
-            } else if (!strcmp(k, "6~")) {
-                if (t->看日志) {
-                    t->日志滚动 -= t->chat_h > 1 ? t->chat_h - 1 : 1;
-                    if (t->日志滚动 < 0) t->日志滚动 = 0;
-                } else {
-                    t->scroll -= t->chat_h > 1 ? t->chat_h - 1 : 1;
-                    if (t->scroll < 0) t->scroll = 0;
-                }
-                重绘(t);
-            } else if (!strcmp(k, "H")) {
-                t->scroll = t->line_count;
-                重绘(t);
-            } else if (!strcmp(k, "F")) {
-                t->scroll = 0;
-                重绘(t);
-            }
-            continue;
-        }
-
-        if (n == 1 && ch[0] == '\t') {
-            切换视图(t);
-            continue;
-        }
-
-
-        if (n == 1 && ch[0] == '\r') {
-            if (t->input_len == 0) continue;
-
-            /* 斜杠命令不用等，立刻交给程序 */
-            if (t->input[0] == '/' && commands_is_command(t->input)) {
-                提交输入(t);
-                continue;
-            }
-
-            /* 8.4.43：回车就是“发这条”。紧跟着还有字节 = 一整块
-               粘贴/语音，回车只当正文换行，整块收完再一次发出去。 */
-            if (紧接还有字节(40)) {
-                追加输入(t, "\n", 1);
-                continue;
-            }
-            提交输入(t);
-            continue;
-
-        }
-
-        /*
-         * 换行符不提交：语音输入/软键盘粘贴常带 LF，
-         * 旧版把每个 LF 都当回车，一段长话就被拆成好几条消息。
-         * 这里当正文里的空格收下，等用户真正按回车再整条提交。
-         */
-        if (n == 1 && ch[0] == '\n') {
-            追加输入(t, " ", 1);
-            continue;
-        }
-
-
-        if (n == 1 && (ch[0] == 0x7f || ch[0] == 0x08)) {
-            if (t->input_len > 0) {
-                int i = t->input_len - 1;
-                while (i > 0 && ((unsigned char)t->input[i] & 0xC0) == 0x80) i--;
-                t->input_len = i;
-                t->input[i] = '\0';
-                重绘(t);
-            }
-            continue;
-        }
-
-        if (n >= 1 && (unsigned char)ch[0] >= 0x20) {
-            追加输入(t, ch, (size_t)n);
-            continue;
-        }
+        if (处理按键(t, ch, n)) break;
     }
 
     term_restore_now();

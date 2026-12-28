@@ -1,5 +1,9 @@
 /*
  * skills.c —— Skill 读取实现
+ * 本文件主要函数：
+ *   skills_read_all   读出全部 skill 正文
+ *   skills_list_text  拼 Skill 索引
+ *   skills_read_index 读索引段
  */
 
 #ifndef _GNU_SOURCE

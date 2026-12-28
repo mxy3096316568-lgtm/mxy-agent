@@ -1,5 +1,10 @@
 /*
  * memory.c —— 会话与交接文档实现
+ * 本文件主要函数：
+ *   memory_load_session  读会话（含备份修复）
+ *   memory_save_session  存会话（原子写 + 版本号）
+ *   memory_write_handoff 写交接文档
+ *   memory_list_sessions 列出历史会话
  */
 
 #ifndef _GNU_SOURCE
@@ -648,6 +653,21 @@ cJSON *memory_list_sessions(const Config *cfg) {
     free_list(names, n);
 
     return arr;
+}
+
+int memory_delete_session(const Config *cfg, const char *sid) {
+    if (!cfg || !sid || !*sid) return -1;
+    /* sid 只能是文件名：带斜杠或 .. 一律拒，别让它删到别处 */
+    if (strchr(sid, '/') || strchr(sid, '\\') || strstr(sid, "..")) return -1;
+    char path[MAX_PATH_LEN];
+    if (会话路径(cfg, sid, path, sizeof(path))) return -1;
+    if (unlink(path) != 0 && errno != ENOENT) return -1;
+    static const char *尾巴[] = {".lock", ".bak-折"};
+    for (size_t i = 0; i < sizeof(尾巴) / sizeof(尾巴[0]); i++) {
+        char p2[MAX_PATH_LEN];
+        if (snprintf(p2, sizeof(p2), "%s%s", path, 尾巴[i]) < (int)sizeof(p2)) unlink(p2);
+    }
+    return 0;
 }
 
 char *memory_guess_title(cJSON *messages) {

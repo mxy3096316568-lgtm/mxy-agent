@@ -1,8 +1,6 @@
 /*
  * tools.h —— 内置工具
  *
- * 对应项目表 5.4。
- *
  * 工具定义是数据，执行是函数。所有工具签名统一：
  *   参数是 cJSON 对象，返回新分配的字符串（调用方 free）。
  */
@@ -53,6 +51,7 @@ void path_for_show(const Config *cfg, const char *abs, char *out, size_t n);
 
 /* 纯只读命令判定：ls/cat/grep/echo… 且没有写到保护路径 */
 int command_is_readonly(const char *cmd);
+int 点名路径写入(const char *s);   /* 9.1.5：命令往规则/技能/钩子写东西 */
 
 /* 内核保护命中判定：写动作 + 碰到程序本体 */
 int kernel_lock_hit(const char *cmd);

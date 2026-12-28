@@ -3,6 +3,10 @@
  *
  * 用 curl 子进程发请求。请求体写到临时文件，用 --data-binary @file 传，
  * 避免命令行上的转义和长度问题（subzeroclaw 也是这个思路）。
+ * 本文件主要函数：
+ *   llm_chat     发一轮请求、收流式增量
+ *   拼请求体     把消息和工具定义拼成请求 JSON
+ *   处理增量     解析 SSE 增量并回调
  */
 
 #ifndef _GNU_SOURCE
@@ -433,6 +437,10 @@ static char *拼请求体(const Config *cfg, cJSON *messages, cJSON *tools, cons
         cJSON_AddStringToObject(root, "reasoning_effort", cfg->reasoning);
     }
 
+    /* 9.1.6：温度 / 最大输出。没配就不发，行为跟以前一样 */
+    if (cfg->temperature >= 0.0) cJSON_AddNumberToObject(root, "temperature", cfg->temperature);
+    if (cfg->max_tokens > 0) cJSON_AddNumberToObject(root, "max_tokens", cfg->max_tokens);
+
     if (messages) {
         cJSON *array = 请求消息(messages, names);
         if (!cJSON_AddItemToObject(root, "messages", array)) {
@@ -476,6 +484,12 @@ static int 处理增量(cJSON *chunk, LLMResult *r, int *finished,
             if (!cJSON_IsString(reason)) return 0;
             if (!strcmp(reason->valuestring, "stop")) *finished = 1;
             else if (!strcmp(reason->valuestring, "tool_calls")) *finished = 2;
+            else if (!strcmp(reason->valuestring, "length")) {
+                /* 9.1.9：给句人话，别只写 length */
+                snprintf(r->error, sizeof(r->error),
+                         "输出到上限被截断（最大输出 太小 或 思考太长）：调大 config.txt 的 最大输出，或把 REASONING 降一档");
+                return 0;
+            }
             else {
                 snprintf(r->error, sizeof(r->error), "回复未完成：%.200s", reason->valuestring);
                 return 0;
@@ -714,6 +728,106 @@ static void 处理用量(cJSON *chunk, LLMResult *r) {
  * 主流程
  * ============================================================ */
 
+/* 读流式响应：select 里同时盯键盘和管道，按 ESC 才能真正中断 */
+static void 读流循环(FILE *fp, LLMResult *out, int *done, int *finished, int *http_code,
+                    StrBuf *line, StrBuf *原始, int *已见首字, int 能读键盘, double 开始,
+                    void (*on_thinking)(const char *, void *), void (*on_content)(const char *, void *), void *ud) {
+    while (1) {
+        if (g_llm_abort) {
+            snprintf(out->error, sizeof(out->error), "已中断");
+            break;
+        }
+
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        int fd = fileno(fp);
+        if (fd < 0 || fd >= FD_SETSIZE) { snprintf(out->error, sizeof(out->error), "流管道不可用"); break; }
+        FD_SET(fd, &rfds);
+        int maxfd = fd;
+        if (能读键盘) {
+            FD_SET(STDIN_FILENO, &rfds);
+            if (STDIN_FILENO > maxfd) maxfd = STDIN_FILENO;
+        }
+
+        /* 200ms 超时：顺便让界面处理缩屏/刷新状态 */
+        struct timeval tv;
+        tv.tv_sec = 0;
+        tv.tv_usec = 200000;
+        int sel = select(maxfd + 1, &rfds, NULL, NULL, &tv);
+        int sel_errno = errno;
+        if (g_llm_tick) g_llm_tick();
+        if (g_llm_abort) break;
+        if (sel < 0) {
+            if (sel_errno == EINTR) continue;
+            snprintf(out->error, sizeof(out->error), "读取流失败：%s", strerror(sel_errno));
+            break;
+        }
+        if (sel == 0) continue;
+
+        if (能读键盘 && FD_ISSET(STDIN_FILENO, &rfds)) {
+            int 继续 = 1;
+            if (g_ui_key_unit) {
+                继续 = g_ui_key_unit();
+            } else {
+                unsigned char k = 0;
+                if (read(STDIN_FILENO, &k, 1) == 1 && (k == 0x1b || k == 0x03)) 继续 = 0;
+            }
+            if (!继续) {
+                g_llm_abort = 1;
+                g_llm_abort_reason = 1;
+                snprintf(out->error, sizeof(out->error), "已中断");
+                break;
+            }
+            continue;
+        }
+
+        if (!FD_ISSET(fd, &rfds)) continue;
+        char buf[8192];
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            if (n < 0 || line->len) snprintf(out->error, sizeof(out->error), "流式响应中途断开");
+            break;
+        }
+        for (ssize_t start = 0; start < n && !g_llm_abort; ) {
+            char *nl = memchr(buf + start, '\n', (size_t)(n - start));
+            size_t size = nl ? (size_t)(nl - (buf + start)) : (size_t)(n - start);
+            if (memchr(buf + start, '\0', size) || line->len + size > 16 * 1024 * 1024) {
+                snprintf(out->error, sizeof(out->error), "流式响应行无效或超过 16 MiB");
+                break;
+            }
+            sb_append_len(line, buf + start, size);
+            start += (ssize_t)size + (nl != NULL);
+            if (!nl) break;
+            char *p = line->data ? str_trim_inplace(line->data) : "";
+            if (str_starts(p, "HTTP_CODE:")) {
+                *http_code = atoi(p + 10);
+            } else if (str_starts(p, "data:")) {
+                p = str_trim_inplace(p + 5);
+                /* 8.4.43：[DONE] 之后服务端常补发心跳/用量行，忽略就行，不当错误 */
+                if (!strcmp(p, "[DONE]")) *done = 1;
+                else if (*p && !*done) {
+                    cJSON *chunk = cJSON_ParseWithOpts(p, NULL, 1);
+                    cJSON *err = cJSON_GetObjectItem(chunk, "error");
+                    if (err && !cJSON_IsNull(err)) {
+                        cJSON *msg = cJSON_GetObjectItem(err, "message");
+                        snprintf(out->error, sizeof(out->error), "%s", cJSON_IsString(msg) && *msg->valuestring ? msg->valuestring : "服务端报告错误");
+                    } else if (!处理增量(chunk, out, finished, on_thinking, on_content, ud, 开始, 已见首字)) {
+                        if (!out->error[0]) snprintf(out->error, sizeof(out->error), "流式响应格式错误");
+                    } else 处理用量(chunk, out);
+                    cJSON_Delete(chunk);
+                }
+            } else if (*p && 原始->len < 400) {
+                size_t len = strlen(p), room = 400 - 原始->len;
+                sb_append_len(原始, p, len < room ? len : room);
+            }
+            sb_clear(line);
+            if (out->error[0]) break;
+        }
+        if (out->error[0]) break;
+}
+}
+
 int llm_chat(const Config *cfg,
              cJSON *messages,
              cJSON *tools,
@@ -769,100 +883,8 @@ int llm_chat(const Config *cfg,
      * 根本没人去读键盘，ESC 要等这次请求结束才生效。
      */
     int 能读键盘 = isatty(STDIN_FILENO);
-    while (1) {
-        if (g_llm_abort) {
-            snprintf(out->error, sizeof(out->error), "已中断");
-            break;
-        }
-
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        int fd = fileno(fp);
-        if (fd < 0 || fd >= FD_SETSIZE) { snprintf(out->error, sizeof(out->error), "流管道不可用"); break; }
-        FD_SET(fd, &rfds);
-        int maxfd = fd;
-        if (能读键盘) {
-            FD_SET(STDIN_FILENO, &rfds);
-            if (STDIN_FILENO > maxfd) maxfd = STDIN_FILENO;
-        }
-
-        /* 200ms 超时：顺便让界面处理缩屏/刷新状态 */
-        struct timeval tv;
-        tv.tv_sec = 0;
-        tv.tv_usec = 200000;
-        int sel = select(maxfd + 1, &rfds, NULL, NULL, &tv);
-        int sel_errno = errno;
-        if (g_llm_tick) g_llm_tick();
-        if (g_llm_abort) break;
-        if (sel < 0) {
-            if (sel_errno == EINTR) continue;
-            snprintf(out->error, sizeof(out->error), "读取流失败：%s", strerror(sel_errno));
-            break;
-        }
-        if (sel == 0) continue;
-
-        if (能读键盘 && FD_ISSET(STDIN_FILENO, &rfds)) {
-            int 继续 = 1;
-            if (g_ui_key_unit) {
-                继续 = g_ui_key_unit();
-            } else {
-                unsigned char k = 0;
-                if (read(STDIN_FILENO, &k, 1) == 1 && (k == 0x1b || k == 0x03)) 继续 = 0;
-            }
-            if (!继续) {
-                g_llm_abort = 1;
-                g_llm_abort_reason = 1;
-                snprintf(out->error, sizeof(out->error), "已中断");
-                break;
-            }
-            continue;
-        }
-
-        if (!FD_ISSET(fd, &rfds)) continue;
-        char buf[8192];
-        ssize_t n = read(fd, buf, sizeof(buf));
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) {
-            if (n < 0 || line.len) snprintf(out->error, sizeof(out->error), "流式响应中途断开");
-            break;
-        }
-        for (ssize_t start = 0; start < n && !g_llm_abort; ) {
-            char *nl = memchr(buf + start, '\n', (size_t)(n - start));
-            size_t size = nl ? (size_t)(nl - (buf + start)) : (size_t)(n - start);
-            if (memchr(buf + start, '\0', size) || line.len + size > 16 * 1024 * 1024) {
-                snprintf(out->error, sizeof(out->error), "流式响应行无效或超过 16 MiB");
-                break;
-            }
-            sb_append_len(&line, buf + start, size);
-            start += (ssize_t)size + (nl != NULL);
-            if (!nl) break;
-            char *p = line.data ? str_trim_inplace(line.data) : "";
-            if (str_starts(p, "HTTP_CODE:")) {
-                http_code = atoi(p + 10);
-            } else if (str_starts(p, "data:")) {
-                p = str_trim_inplace(p + 5);
-                /* 8.4.43：[DONE] 之后服务端常补发心跳/用量行，忽略就行，不当错误 */
-                if (!strcmp(p, "[DONE]")) done = 1;
-                else if (*p && !done) {
-                    cJSON *chunk = cJSON_ParseWithOpts(p, NULL, 1);
-                    cJSON *err = cJSON_GetObjectItem(chunk, "error");
-                    if (err && !cJSON_IsNull(err)) {
-                        cJSON *msg = cJSON_GetObjectItem(err, "message");
-                        snprintf(out->error, sizeof(out->error), "%s", cJSON_IsString(msg) && *msg->valuestring ? msg->valuestring : "服务端报告错误");
-                    } else if (!处理增量(chunk, out, &finished, on_thinking, on_content, ud, 开始, &已见首字)) {
-                        if (!out->error[0]) snprintf(out->error, sizeof(out->error), "流式响应格式错误");
-                    } else 处理用量(chunk, out);
-                    cJSON_Delete(chunk);
-                }
-            } else if (*p && 原始.len < 400) {
-                size_t len = strlen(p), room = 400 - 原始.len;
-                sb_append_len(&原始, p, len < room ? len : room);
-            }
-            sb_clear(&line);
-            if (out->error[0]) break;
-        }
-        if (out->error[0]) break;
-    }
+    读流循环(fp, out, &done, &finished, &http_code, &line, &原始, &已见首字, 能读键盘, 开始,
+             on_thinking, on_content, ud);
 
     sb_free(&line);
     if (g_llm_abort || out->error[0]) 杀掉进程组(child);

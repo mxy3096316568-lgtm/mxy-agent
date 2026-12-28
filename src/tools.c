@@ -1,10 +1,15 @@
 /*
  * tools.c —— 内置工具实现
  *
- * 对应项目表 5.4，共 21 个工具。
+ * 工具定义表 g_tools + 运行期拼插件和工具包。
  *
- * 文件类工具限制在工作区内（项目表 3.3）。
+ * 文件类工具限制在工作区内。
  * 工具包管理和压缩由 core.c 特判，这里只放定义。
+ * 本文件主要函数：
+ *   工具_读文件   读工作区内的文本文件
+ *   工具_执行命令 跑 shell 命令（含 KERNEL_LOCK / 只读判定）
+ *   工具_跑Python  跑一段 Python
+ *   tool_definitions 拼工具定义表
  */
 
 #ifndef _GNU_SOURCE
@@ -24,6 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/select.h>
@@ -525,6 +531,22 @@ static void 去掉半个字(StrBuf *b) {
  * 现在改成：裸 fd + 非阻塞读 + 自己计时，超时杀整个进程组；
  * 主进程退出后再给 0.5 秒收尾，后台孙进程不会把界面拖死。
  */
+/* 收尾：先给子进程 1 秒，赖着不走就杀整个进程组 */
+static void 收尾子进程(pid_t child, int *status, int *已收尸) {
+    if (*已收尸) return;
+    for (int i = 0; i < 20; i++) {
+        pid_t w = waitpid(child, status, WNOHANG);
+        if (w == child) { *已收尸 = 1; break; }
+        usleep(50 * 1000);
+    }
+    if (!*已收尸) {
+        kill(-child, SIGKILL);
+        kill(child, SIGKILL);
+        waitpid(child, status, 0);
+        *已收尸 = 1;
+    }
+}
+
 static char *捕获子进程(const char *cmd, const char *cwd, int timeout_sec, const char *plugin_args) {
     int 上限 = 捕获显示上限;
 
@@ -634,19 +656,7 @@ static char *捕获子进程(const char *cmd, const char *cwd, int timeout_sec, 
     close(fd);
 
     /* 收尾：先给 1 秒，赖着不走就杀进程组 */
-    if (!已收尸) {
-        for (int i = 0; i < 20; i++) {
-            pid_t w = waitpid(child, &status, WNOHANG);
-            if (w == child) { 已收尸 = 1; break; }
-            usleep(50 * 1000);
-        }
-        if (!已收尸) {
-            kill(-child, SIGKILL);
-            kill(child, SIGKILL);
-            waitpid(child, &status, 0);
-            已收尸 = 1;
-        }
-    }
+    收尾子进程(child, &status, &已收尸);
 
     去掉半个字(&out);
 
@@ -911,6 +921,47 @@ int command_is_readonly(const char *cmd) {
     return 只读;
 }
 
+/*
+ * 9.1.5：命令里有没有「往规则/技能/钩子/配置写东西」的动作。
+ * 判据：串里点了那 6 个需要用户点名的前缀 且 是真写（写词 / 真重定向 / sed -i）。
+ * 纯只读（cat/grep/ls）一律放行。
+ */
+static const char *点名前缀[] = {
+    "skills/", "配置/", ".termux/hooks", ".bashrc", ".bash_profile", "05-交接/", NULL
+};
+
+static int 含点名前缀(const char *s) {
+    if (!s) return 0;
+    for (int i = 0; 点名前缀[i]; i++)
+        if (strstr(s, 点名前缀[i])) return 1;
+    return 0;
+}
+
+int 点名路径写入(const char *s) {
+    if (!s || !*s) return 0;
+    if (!含点名前缀(s)) return 0;
+    if (command_is_readonly(s)) return 0;
+    char *bare = 去引号副本(s);
+    char *copy = str_dup(bare ? bare : "");
+    int 命中 = 0;
+    char *seg = copy;
+    for (;;) {
+        char *nxt = 切一段(seg);
+        char 词[64];
+        const char *w = 段首词(seg, 词, sizeof(词));
+        if (真重定向(seg)) 命中 = 1;
+        else if (w && *w) {
+            if (!strcmp(w, "sed") && strstr(seg, " -i")) 命中 = 1;
+            else if (是写词(w)) 命中 = 1;
+        }
+        if (命中 || !nxt) break;
+        seg = nxt;
+    }
+    free(copy);
+    free(bare);
+    return 命中;
+}
+
 int kernel_lock_hit(const char *cmd) {
     if (!cmd || !*cmd) return 0;
     if (getenv("MXY_KERNEL_UNLOCK")) return 0;
@@ -1079,10 +1130,12 @@ static int 有_termux_api(const char *bin) {
     return system(path) == 0;
 }
 
+#define 手机功能不可用 "没装 Termux:API 应用，手机功能不可用"
+
 static char *工具_发通知(const Config *cfg, cJSON *args, void *ctx) {
     (void)cfg; (void)ctx;
     if (!有_termux_api("termux-notification")) {
-        return str_dup("没装 Termux:API 应用，手机功能不可用");
+        return str_dup(手机功能不可用);
     }
     const char *title = arg_str(args, "title", "MXY");
     const char *content = arg_str(args, "content", "");
@@ -1105,7 +1158,7 @@ static char *工具_发通知(const Config *cfg, cJSON *args, void *ctx) {
 static char *工具_设剪贴板(const Config *cfg, cJSON *args, void *ctx) {
     (void)cfg; (void)ctx;
     if (!有_termux_api("termux-clipboard-set")) {
-        return str_dup("没装 Termux:API 应用，手机功能不可用");
+        return str_dup(手机功能不可用);
     }
     StrBuf cmd;
     sb_init(&cmd);
@@ -1124,7 +1177,7 @@ static char *工具_设剪贴板(const Config *cfg, cJSON *args, void *ctx) {
 static char *工具_读剪贴板(const Config *cfg, cJSON *args, void *ctx) {
     (void)cfg; (void)args; (void)ctx;
     if (!有_termux_api("termux-clipboard-get")) {
-        return str_dup("没装 Termux:API 应用，手机功能不可用");
+        return str_dup(手机功能不可用);
     }
     return 跑命令捕获("termux-clipboard-get 2>&1", "/", 20, 8000);
 }
@@ -1132,7 +1185,7 @@ static char *工具_读剪贴板(const Config *cfg, cJSON *args, void *ctx) {
 static char *工具_打开(const Config *cfg, cJSON *args, void *ctx) {
     (void)cfg; (void)ctx;
     if (!有_termux_api("termux-open")) {
-        return str_dup("没装 Termux:API 应用，手机功能不可用");
+        return str_dup(手机功能不可用);
     }
     const char *target = arg_str(args, "target", "");
     if (!*target) return str_dup("需要提供 target（网址或文件路径）");
@@ -1149,7 +1202,7 @@ static char *工具_打开(const Config *cfg, cJSON *args, void *ctx) {
 static char *工具_发短信(const Config *cfg, cJSON *args, void *ctx) {
     (void)cfg; (void)ctx;
     if (!有_termux_api("termux-sms-send")) {
-        return str_dup("没装 Termux:API 应用，手机功能不可用");
+        return str_dup(手机功能不可用);
     }
     const char *num = arg_str(args, "number", "");
     if (!*num) return str_dup("需要提供 number");
@@ -1167,7 +1220,7 @@ static char *工具_发短信(const Config *cfg, cJSON *args, void *ctx) {
 static char *工具_电池(const Config *cfg, cJSON *args, void *ctx) {
     (void)cfg; (void)args; (void)ctx;
     if (!有_termux_api("termux-battery-status")) {
-        return str_dup("没装 Termux:API 应用，手机功能不可用");
+        return str_dup(手机功能不可用);
     }
     return 跑命令捕获("termux-battery-status 2>&1", "/", 20, 4000);
 }
@@ -1356,6 +1409,107 @@ static int 设启用(const Config *cfg, const char *name, int 开) {
     return rc == 0;
 }
 
+/* 自动化 action=add：建任务目录 + 脚本 + 挂到 HOME/.termux */
+static char *自动化加任务(const Config *cfg, const char *name, const char *prompt, const char *script) {
+    if (!*prompt && !*script) return str_dup("需要 prompt（要 AI 做什么）或 script（脚本内容）");
+
+    char *ad = 自动化目录(cfg);
+    char *d = path_join(ad, name);
+    char *config_path = realpath(cfg->config_path, NULL);
+    char *workspace = realpath(cfg->workspace, NULL);
+    if (!config_path || !workspace || mkdir_p(d) != 0) {
+        free(config_path); free(workspace); free(d); free(ad);
+        return str_dup("找不到当前配置或无法在工作区创建任务目录");
+    }
+    char *qconfig = sh_quote(config_path);
+    free(config_path);
+
+    StrBuf sh; sb_init(&sh);
+    sb_append(&sh, "#!/data/data/com.termux/files/usr/bin/bash\n");
+    sb_printf(&sh, "# 由 mxy 生成：%s\n", name);
+    sb_append(&sh, "export PREFIX=/data/data/com.termux/files/usr\n");
+    sb_append(&sh, "export PATH=\"$PREFIX/bin:$PATH\"\n");
+    sb_printf(&sh, "export MXY_CONFIG=%s\n", qconfig);
+    if (*script) {
+        sb_append(&sh, script);
+        sb_append(&sh, "\n");
+    } else {
+        char *qprompt = sh_quote(prompt);
+        char *log_path = path_join(workspace, "03-临时/mxy-自动.log");
+        char *qlog = sh_quote(log_path);
+        sb_append(&sh, "set -o pipefail\n{\n  echo \"===== $(date '+%F %T') =====\"\n");
+        sb_printf(&sh, "  mxy -p %s 2>&1 | sed '/^linker: Warning:/d; /^WARNING: linker:/d'\n", qprompt);
+        sb_printf(&sh, "} >> %s\n", qlog);
+        free(qprompt); free(log_path); free(qlog);
+    }
+    free(qconfig); free(workspace);
+
+    char *sf = path_join(d, "脚本.sh");
+    char *vf = path_join(d, "描述.txt");
+    int saved = write_file(sf, sh.data) == 0 &&
+                write_file(vf, *prompt ? prompt : "（自定义脚本）") == 0;
+    free(vf); free(sf);
+
+    char *td = 任务家目录();
+    char *temp = path_join(td, ".mxy-XXXXXXXX");
+    StrBuf hook;
+    sb_init(&hook);
+    sb_printf(&hook, "%s/%s.sh", td, name);
+    int ok = 0;
+    if (saved && mkdir_p(td) == 0) {
+        int fd = mkstemp(temp);
+        if (fd >= 0) {
+            FILE *file = fdopen(fd, "wb");
+            if (file) {
+                int complete = fwrite(sh.data, 1, sh.len, file) == sh.len &&
+                               fchmod(fd, 0700) == 0;
+                if (fclose(file) == 0 && complete) ok = rename(temp, hook.data) == 0;
+            } else {
+                close(fd);
+            }
+            if (!ok) unlink(temp);
+        }
+    }
+    sb_free(&sh); sb_free(&hook); free(temp); free(td);
+
+    char *mk = path_join(d, "启用");
+    int marked = ok && write_file(mk, "1\n") == 0;
+    free(mk); free(d); free(ad);
+    if (!saved) return str_dup("保存自动化任务失败");
+    if (!ok) return str_dup("已保存任务，但挂载失败，检查 HOME/.termux 是否可写");
+    if (!marked) return str_dup("已挂载任务，但写入工作区启用标记失败");
+    return str_dup("已创建并挂上（Termux:Tasker 里能看到这个脚本了）");
+}
+
+/* 9.1.5：递归删目录，直接用 opendir/unlink/rmdir，不拼 shell 命令
+ * （原先 delete 用的是 system("rm -rf '%s'")，name 里带单引号就能注入） */
+static int 删目录递归(const char *path, int depth) {
+    if (!path || !*path || depth > 32) return -1;
+    struct stat st;
+    if (lstat(path, &st) != 0) return -1;
+    if (!S_ISDIR(st.st_mode)) return unlink(path);
+
+    DIR *d = opendir(path);
+    if (!d) return -1;
+    int ok = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        char *sub = path_join(path, e->d_name);
+        if (!sub) { ok = -1; continue; }
+        struct stat sst;
+        if (lstat(sub, &sst) == 0 && S_ISDIR(sst.st_mode)) {
+            if (删目录递归(sub, depth + 1) != 0) ok = -1;
+        } else if (unlink(sub) != 0) {
+            ok = -1;
+        }
+        free(sub);
+    }
+    closedir(d);
+    if (rmdir(path) != 0) ok = -1;
+    return ok;
+}
+
 static char *工具_自动化(const Config *cfg, cJSON *args, void *ctx) {
     (void)ctx;
     const char *action = arg_str(args, "action", "list");
@@ -1400,76 +1554,7 @@ static char *工具_自动化(const Config *cfg, cJSON *args, void *ctx) {
         return str_dup("name 里不要带空格和斜杠");
     }
 
-    if (!strcmp(action, "add")) {
-        if (!*prompt && !*script) return str_dup("需要 prompt（要 AI 做什么）或 script（脚本内容）");
-
-        char *ad = 自动化目录(cfg);
-        char *d = path_join(ad, name);
-        char *config_path = realpath(cfg->config_path, NULL);
-        char *workspace = realpath(cfg->workspace, NULL);
-        if (!config_path || !workspace || mkdir_p(d) != 0) {
-            free(config_path); free(workspace); free(d); free(ad);
-            return str_dup("找不到当前配置或无法在工作区创建任务目录");
-        }
-        char *qconfig = sh_quote(config_path);
-        free(config_path);
-
-        StrBuf sh; sb_init(&sh);
-        sb_append(&sh, "#!/data/data/com.termux/files/usr/bin/bash\n");
-        sb_printf(&sh, "# 由 mxy 生成：%s\n", name);
-        sb_append(&sh, "export PREFIX=/data/data/com.termux/files/usr\n");
-        sb_append(&sh, "export PATH=\"$PREFIX/bin:$PATH\"\n");
-        sb_printf(&sh, "export MXY_CONFIG=%s\n", qconfig);
-        if (*script) {
-            sb_append(&sh, script);
-            sb_append(&sh, "\n");
-        } else {
-            char *qprompt = sh_quote(prompt);
-            char *log_path = path_join(workspace, "03-临时/mxy-自动.log");
-            char *qlog = sh_quote(log_path);
-            sb_append(&sh, "set -o pipefail\n{\n  echo \"===== $(date '+%F %T') =====\"\n");
-            sb_printf(&sh, "  mxy -p %s 2>&1 | sed '/^linker: Warning:/d; /^WARNING: linker:/d'\n", qprompt);
-            sb_printf(&sh, "} >> %s\n", qlog);
-            free(qprompt); free(log_path); free(qlog);
-        }
-        free(qconfig); free(workspace);
-
-        char *sf = path_join(d, "脚本.sh");
-        char *vf = path_join(d, "描述.txt");
-        int saved = write_file(sf, sh.data) == 0 &&
-                    write_file(vf, *prompt ? prompt : "（自定义脚本）") == 0;
-        free(vf); free(sf);
-
-        char *td = 任务家目录();
-        char *temp = path_join(td, ".mxy-XXXXXXXX");
-        StrBuf hook;
-        sb_init(&hook);
-        sb_printf(&hook, "%s/%s.sh", td, name);
-        int ok = 0;
-        if (saved && mkdir_p(td) == 0) {
-            int fd = mkstemp(temp);
-            if (fd >= 0) {
-                FILE *file = fdopen(fd, "wb");
-                if (file) {
-                    int complete = fwrite(sh.data, 1, sh.len, file) == sh.len &&
-                                   fchmod(fd, 0700) == 0;
-                    if (fclose(file) == 0 && complete) ok = rename(temp, hook.data) == 0;
-                } else {
-                    close(fd);
-                }
-                if (!ok) unlink(temp);
-            }
-        }
-        sb_free(&sh); sb_free(&hook); free(temp); free(td);
-
-        char *mk = path_join(d, "启用");
-        int marked = ok && write_file(mk, "1\n") == 0;
-        free(mk); free(d); free(ad);
-        if (!saved) return str_dup("保存自动化任务失败");
-        if (!ok) return str_dup("已保存任务，但挂载失败，检查 HOME/.termux 是否可写");
-        if (!marked) return str_dup("已挂载任务，但写入工作区启用标记失败");
-        return str_dup("已创建并挂上（Termux:Tasker 里能看到这个脚本了）");
-    }
+    if (!strcmp(action, "add")) return 自动化加任务(cfg, name, prompt, script);
 
     if (!strcmp(action, "enable") || !strcmp(action, "disable")) {
         int 开 = !strcmp(action, "enable");
@@ -1495,13 +1580,11 @@ static char *工具_自动化(const Config *cfg, cJSON *args, void *ctx) {
     if (!strcmp(action, "delete")) {
         char *ad = 自动化目录(cfg);
         char *d = path_join(ad, name);
-        char cmd[600];
-        snprintf(cmd, sizeof(cmd), "rm -rf '%s'", d);
-        system(cmd);
+        删目录递归(d, 0);                       /* 9.1.5：不走 shell，没有注入 */
         char *td = 任务家目录();
         char *f = path_join(td, name);
-        snprintf(cmd, sizeof(cmd), "rm -f '%s.sh'", f);
-        system(cmd);
+        char *sh = malloc(strlen(f) + 4);
+        if (sh) { sprintf(sh, "%s.sh", f); unlink(sh); free(sh); }
         free(f); free(td); free(d); free(ad);
         return str_dup("已删除（连钩子一起）");
     }
@@ -1600,7 +1683,7 @@ const Tool g_tools[] = {
      1, 工具_自动化},
 
     {"上下文管理", "上下文压缩与找回。action：status 看用量和已压缩区间 / compress 把老对话压成摘要（keep_recent 保留最近几轮）/ decompress 恢复某区间原文（id）/ search 在压缩记录和落盘文件里搜关键词（keyword）/ unfold 取消折叠，把折掉的老对话全部恢复原样。",
-     "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"status\",\"compress\",\"decompress\",\"search\",\"unfold\"]},\"keep_recent\":{\"type\":\"integer\"},\"id\":{\"type\":\"integer\"},\"keyword\":{\"type\":\"string\"},\"强调\":{\"type\":\"string\"}},\"required\":[\"action\"]}",
+     "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"status\",\"compress\",\"decompress\",\"search\",\"unfold\"]},\"keep_recent\":{\"type\":\"integer\"},\"id\":{\"type\":\"integer\"},\"keyword\":{\"type\":\"string\"},\"emphasis\":{\"type\":\"string\"}},\"required\":[\"action\"]}",
      0, 工具_占位},
 
     {"看图", "看工作区里的一张图片（png/jpg/gif/webp）。图会作为图片附在工具结果后面发给模型，看懂后再回答。分析截图、Godot 渲染图、界面截图时用。",

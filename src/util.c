@@ -1,5 +1,9 @@
 /*
  * util.c —— 通用工具实现
+ * 本文件主要函数：
+ *   sb_append    往 StrBuf 追加
+ *   path_join    拼路径
+ *   utf8_safe_len 取不会切断汉字的字节数
  */
 
 #ifndef _GNU_SOURCE

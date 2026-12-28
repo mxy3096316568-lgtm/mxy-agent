@@ -1,8 +1,6 @@
 /*
  * core.h —— 主循环
  *
- * 对应项目表 5.3。
- *
  * 一次对话：拼提示词 → 加用户消息 → 调模型 → 有工具调用就执行 →
  * 结果塞回 → 再调 → 直到模型不再要工具 → 保存会话。
  */
@@ -74,6 +72,9 @@ int session_reset(Session *s);
 /* 载入历史会话，返回 0 成功 */
 int  session_load(Session *s, const char *sid);
 
+/* 取出最后一条用户消息并把这条及之后的都删掉，返回原文（新分配，调用方 free） */
+char *session_take_last_user(Session *s);
+
 /* 存当前会话 */
 int session_save(Session *s);
 
@@ -111,7 +112,7 @@ int tool_needs_confirm(Session *s, const char *name, cJSON *args);
 /* 确认来源：内核保护 / 危险命令清单 / 敏感路径 / 普通操作 */
 const char *tool_confirm_kind(Session *s, const char *name, cJSON *args);
 
-/* 压缩（对应项目表 5.7） */
+/* 压缩 */
 int  session_compress_auto(Session *s);
 int  session_archive(Session *s, const char *强调);
 long long session_context_used(Session *s);

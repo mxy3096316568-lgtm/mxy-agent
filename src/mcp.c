@@ -2,6 +2,10 @@
  * mcp.c —— MCP 客户端实现
  *
  * 用 curl 发 POST，body 写临时文件，避免命令行转义问题。
+ * 本文件主要函数：
+ *   mcp_list_tools 拿 MCP 服务器的工具表
+ *   mcp_call_tool  调一个 MCP 工具
+ *   rpc            发一条 JSON-RPC
  */
 
 #ifndef _GNU_SOURCE
