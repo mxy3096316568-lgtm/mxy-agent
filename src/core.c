@@ -23,6 +23,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
@@ -3047,9 +3048,7 @@ static int 开场准备(Session *s, const char *input) {
     return 0;
 }
 
-/* 9.1.9：连续只读护栏 —— 只读不改就一路读下去（实测最长 80 轮） */
-#define 只读报警 12
-#define 只读中止 20
+/* 9.1.10：连续只读护栏的阈值改从配置取（只读报警/只读中止，见 config.c） */
 
 /* 命令里有没有“动笔”：重定向写文件、就地改、搬移删除都要认出来。
    >/dev/null 和 2>&1 这种只是接管道，不算。 */
@@ -3110,11 +3109,26 @@ static int 是写类工具(const char *name, cJSON *args) {
     return 0;
 }
 
+/* 9.1.10：给工具返回正文算一个 FNV-1a 64 位指纹（只看前 8KB），用来判断「有没有新信息」 */
+#define 指纹表长 32
+static int 算指纹(const char *s, uint64_t *out) {
+    if (!s || !*s) return 0;
+    uint64_t h = 1469598103934665603ULL;
+    for (size_t i = 0; i < 8192 && s[i]; i++) {
+        h ^= (unsigned char)s[i];
+        h *= 1099511628211ULL;
+    }
+    *out = h;
+    return 1;
+}
+
 /* 逐条执行本轮模型返回的工具调用；返回 1 = 出错（本轮要中止），0 = 正常 */
 static int 执行一批工具(Session *s, LLMResult *r, char *上次签名, size_t 签名长,
-                        int *重复次数, int *连续只读) {
+                        int *重复次数, int *连续只读,
+                        uint64_t *见过, int *见过数) {
     int 出错 = 0;
     int 本批有写 = 0;
+    int 本批有新信息 = 0;
 
     /* 逐个执行 */
     for (int i = 0; i < r->call_count; i++) {
@@ -3236,6 +3250,21 @@ static int 执行一批工具(Session *s, LLMResult *r, char *上次签名, size
         }
 
         char *result = execute_tool(s, name, r->calls[i].args);
+
+        /* 9.1.10：工具返回正文没见过的内容 → 算拿到新信息（同一份文件再看一遍不算） */
+        if (result && 见过 && 见过数) {
+            uint64_t fp = 0;
+            if (算指纹(result, &fp)) {
+                int 有 = 0;
+                for (int k = 0; k < 指纹表长; k++) if (见过[k] == fp) { 有 = 1; break; }
+                if (!有) {
+                    见过[*见过数 % 指纹表长] = fp;   /* 满了环形覆盖最旧的 */
+                    (*见过数)++;
+                    本批有新信息 = 1;
+                }
+            }
+        }
+
         if (g_llm_abort) 出错 = 1;
         hooks_run("tool_after", s, NULL, NULL, name, NULL);
 
@@ -3257,9 +3286,9 @@ static int 执行一批工具(Session *s, LLMResult *r, char *上次签名, size
 
     挂工具图片(s);
 
-    /* 9.1.9：这一批全是只读 → 连续只读 +1；动了笔就清零 */
+    /* 9.1.10：这一批既没动手又没拿到新信息 → 计数 +1；动了笔、或拿到以前没见过的东西 → 清零 */
     if (连续只读) {
-        if (本批有写) *连续只读 = 0;
+        if (本批有写 || 本批有新信息) *连续只读 = 0;
         else (*连续只读)++;
     }
 
@@ -3328,7 +3357,13 @@ int session_send(Session *s, const char *input) {
     int 重复次数 = 0;
     int 完成 = 0;
     int 出错 = 0;
-    int 连续只读 = 0;         /* 9.1.9：连续只读不改的轮数（护栏） */
+    int 连续只读 = 0;         /* 9.1.10：连续「没动手也没新信息」的轮数（护栏） */
+    uint64_t 见过[指纹表长] = {0};   /* 9.1.10：本回合见过的工具输出指纹 */
+    int 见过数 = 0;
+    int 只读报警阈 = s->cfg->只读报警;
+    int 只读中止阈 = s->cfg->只读中止;
+    /* 9.1.11：只读报警 = 0 是总开关 —— 报警关了就连中止一起关，整道护栏不看 */
+    if (只读报警阈 <= 0) 只读中止阈 = 0;
     int 补一轮 = 0;           /* 9.1.9：轮数用完但还有插话没回 → 多给 1 轮 */
 
     for (int turn = 0; turn < s->cfg->max_turns + 补一轮 && !完成 && !出错; turn++) {
@@ -3483,18 +3518,21 @@ int session_send(Session *s, const char *input) {
          * 等整批结果都补齐后再落盘（见循环末尾）。
          */
 
-        if (执行一批工具(s, &r, 上次签名, sizeof(上次签名), &重复次数, &连续只读)) 出错 = 1;
-        else if (连续只读 == 只读报警) {
+        if (执行一批工具(s, &r, 上次签名, sizeof(上次签名), &重复次数, &连续只读,
+                          见过, &见过数)) 出错 = 1;
+        else if (只读报警阈 > 0 && 连续只读 == 只读报警阈) {
             /* 只给模型看，不弹给用户：催它别再只看、直接动手 */
             cJSON *um = 新历史消息("user");
             char 催[256];
             snprintf(催, sizeof(催),
                      "已连续只读 %d 轮，没有任何改动。别再看，直接动手改，或者一句话说明卡在哪。",
-                     只读报警);
+                     只读报警阈);
             cJSON_AddStringToObject(um, "content", 催);
             cJSON_AddItemToArray(s->messages, um);
-        } else if (连续只读 >= 只读中止) {
-            通知(s, "系统", "已连续只读 20 轮没动手，先停下来");
+        } else if (只读中止阈 > 0 && 连续只读 >= 只读中止阈) {
+            char 停[128];
+            snprintf(停, sizeof(停), "已连续只读 %d 轮没动手，先停下来", 只读中止阈);
+            通知(s, "系统", 停);
             出错 = 1;
         }
     }

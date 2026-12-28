@@ -56,6 +56,8 @@ void config_init(Config *c) {
     c->max_tokens = 0;
     c->context_k = 128;
     c->max_turns = 50;
+    c->只读报警 = 12;   /* 9.1.10：连续没新信息 12 批催一句 */
+    c->只读中止 = 20;   /* 9.1.10：连续 20 批熔断 */
     c->handoff_every = 0;   /* 默认关闭自动交接：每 N 轮会多调一次模型；/handoff 可手动更新 */
     c->handoff_max_bytes = 12000;  /* 交接注入上限；8.4.27 及以前是硬编码 6000，太容易切掉硬规则 */
     c->vision = 1;
@@ -261,6 +263,8 @@ static int apply_kv(Config *c, const char *key, const char *val) {
     if (!strcmp(key, "UI_STYLE")) return set_str(c->ui_style, sizeof(c->ui_style), val);
     if (!strcmp(key, "CONTEXT_K")) return parse_int(val, 1, 1000000, &c->context_k);
     if (!strcmp(key, "MAX_TURNS")) return parse_int(val, 1, 1000, &c->max_turns);
+    if (!strcmp(key, "只读报警")) return parse_int(val, 0, 200, &c->只读报警);
+    if (!strcmp(key, "只读中止")) return parse_int(val, 0, 300, &c->只读中止);
     if (!strcmp(key, "HANDOFF_EVERY")) return parse_int(val, 0, 100, &c->handoff_every);
     if (!strcmp(key, "CONTEXT_BUDGET")) return parse_int(val, 0, 2000000, &c->context_budget);
     if (!strcmp(key, "FOLD_TOKENS")) return parse_int(val, 1000, 10000000, &c->fold_tokens);
