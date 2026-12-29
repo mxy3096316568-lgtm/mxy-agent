@@ -176,9 +176,14 @@ def regress():
         chat([packet({'tool_calls': [call('fixture', '{')]})], exit=18, ok=False, requests=1)
         # 参数文本解析不了（协议层坏批次）：整批拒绝，绝不拿半截参数执行。
         for broken in [call('fixture', '{', 1), call('fixture', '{} trailing', 1),
-                       call('fixture', [], 1), call('fixture', {}, 1, 'call_0'),
-                       call('unknown-fixture', {}, 1)]:
+                       call('fixture', [], 1), call('fixture', {}, 1, 'call_0')]:
             chat([batch(valid, broken), done, tail], ok=False, requests=1)
+        # 9.1.14：工具名不存在不是协议层坏批次 —— 内核跳过这一条、塞一句提示、
+        # 好的照常执行，整轮照旧成功（退出码 0）。
+        skipped = chat([batch(valid, call('unknown-fixture', {}, 1)), done, tail],
+                       runs=1, requests=2)
+        assert 'unknown-fixture' in skipped and '不存在' in skipped, skipped[-500:]
+        assert 'FIXTURE_OK' in skipped, skipped[-500:]
         # 参数能解析但不符合工具约束：只跳过这一条，好的照常执行。
         for bad in [call('写文件', {'path': 'bad-args-target'}, 1),
                     call('调用工具', {'name': '写文件', 'args': {}}, 1)]:
@@ -191,7 +196,7 @@ def regress():
 
         def wire_for(body, description):
             return next(t['function']['name'] for t in body['tools']
-                        if t['function']['description'] == description)
+                        if t['function']['description'].startswith(description))
 
         first = requests()[0]
         candidate = wire_for(first, 'UNICODE_PLUGIN')
@@ -225,7 +230,10 @@ def regress():
         for name, args in [(shell_alias, forbidden), ('执行命令', forbidden),
                            ('调用工具', {'name': '执行命令', 'args': forbidden})]:
             output = chat([batch(call(name, args)), done], runs=1)
-            assert '[跳过] 执行命令' in output and 'APPROVAL_STUB_RAN' not in output
+            # 9.1.x 之后：危险命令清单里的命令在防注入闸就被硬拒（早于确认闸），
+            # 非交互模式连确认都不会弹。拦住的结论不变：stub 一个字都没跑。
+            assert 'APPROVAL_STUB_RAN' not in output, output[-400:]
+            assert '防注入硬拒' in output or '[跳过]' in output, output[-400:]
         file = ws / 'new/nested/result'
         chat([batch(call('写文件', {'path': 'new/nested/result', 'content': 'fixture'})), done], runs=1)
         assert file.read_text() == 'fixture'

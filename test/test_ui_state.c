@@ -155,6 +155,15 @@ int main(int argc, char **argv) {
         t->看日志 = 1;
         重绘(t);
         expect_row(t, 0, "new session");
+        /* 9.1.14：空会话不落盘（memory_save_version 里那条规则），
+           这里先塞一条真实用户消息，session_save 才会真写文件，
+           后面的 打开会话ID(sid) 才找得到它。 */
+        {
+            cJSON *seed = cJSON_CreateObject();
+            assert(seed && cJSON_AddStringToObject(seed, "role", "user") &&
+                   cJSON_AddStringToObject(seed, "content", "seed message"));
+            cJSON_AddItemToArray(s->messages, seed);
+        }
         assert(session_save(s) == 0);
         char sid[sizeof(s->sid)];
         snprintf(sid, sizeof(sid), "%s", s->sid);

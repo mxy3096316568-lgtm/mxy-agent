@@ -77,10 +77,18 @@ int main(int argc, char **argv) {{
     /* History keeps text and the image part; reload reproduces it. */
     cJSON *last = cJSON_GetArrayItem(s->messages, cJSON_GetArraySize(s->messages) - 2);
     cJSON *content = cJSON_GetObjectItem(last, "content");
-    assert(cJSON_IsArray(content) && cJSON_GetArraySize(content) == 3);
+    /* 9.1.14：图只在收到它那一轮真发出去；一轮结束后 折叠全部图() 把它折成
+       带原图路径的文字占位（base64 不再留在历史里）。所以这里断言
+       「只剩文字分片，且占位文字带着原图路径」。
+       发出去那一轮真实的 image_url 由下面的 body 断言盯着。 */
+    assert(cJSON_IsArray(content) && cJSON_GetArraySize(content) == 2);
     assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(content, 0), "type")), "text"));
-    assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(content, 1), "type")), "image_url"));
-    assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(content, 2), "type")), "text"));
+    assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(content, 1), "type")), "text"));
+    {{
+        char *folded = message_text(last);
+        assert(strstr(folded, "图已看过") && strstr(folded, argv[2]));
+        free(folded);
+    }}
     char *shown = message_text(last);
     assert(strstr(shown, "这张图里是什么"));
     free(shown);

@@ -2165,7 +2165,8 @@ static void 提交插话(TUI *t, char *文字) {
         size_t 新长 = strlen(文字);
         char *合 = realloc(t->排队[t->排队数 - 1], 旧长 + 新长 + 2);
         if (合) {
-            int 用空格 = 旧长 > 0 && 文字[0] != ' ' && t->排队[t->排队数 - 1][旧长 - 1] != ' ';
+            /* realloc 之后旧块已释放，判空格要看新块 合，不能再看 t->排队[...] */
+            int 用空格 = 旧长 > 0 && 文字[0] != ' ' && 合[旧长 - 1] != ' ';
             if (用空格) 合[旧长++] = ' ';
             memcpy(合 + 旧长, 文字, 新长 + 1);
             t->排队[t->排队数 - 1] = 合;
@@ -3604,7 +3605,12 @@ int ui_run(UI *ui) {
     char head[512];
     snprintf(head, sizeof(head), "MXY %s · 工作区 %s", MXY_VERSION, t->cfg->workspace);
     加折行(t, "", head, COL_SYS);
-    加折行(t, "", "输入 /help 看命令 · PgUp/PgDn 翻页 · Ctrl+P 调上一条输入 · Tab 切数据视图 · 思考中可直接打字插话 · Esc 中断 · Ctrl+C 退出", COL_SYS);
+    /* 9.1.14：12×41 这种窄屏上，长横幅折成 5 行会把首屏挤满，
+       连「输入 /help」都被挤出屏幕，所以矮屏只打一行短的 */
+    if (t->rows < 14 || t->cols < 44)
+        加折行(t, "", "输入 /help 看命令 · Esc 中断", COL_SYS);
+    else
+        加折行(t, "", "输入 /help 看命令 · PgUp/PgDn 翻页 · Ctrl+P 调上一条输入 · Tab 切数据视图 · 思考中可直接打字插话 · Esc 中断 · Ctrl+C 退出", COL_SYS);
 
     重绘(t);
 
