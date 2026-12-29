@@ -467,6 +467,21 @@ static char *拼请求体(const Config *cfg, cJSON *messages, cJSON *tools, cons
  * 解析一段增量
  * ============================================================ */
 
+/* 9.1.21（批 4-3）：工具名是分片到达的，往 call->name 上拼（原内联版搬出来）。
+ * 失败时 call->name 仍是 NULL，由调用方判。 */
+static void 接工具名(ToolCall *call, const char *名) {
+    if (call->name) {
+        StrBuf tmp;
+        sb_init(&tmp);
+        sb_append(&tmp, call->name);
+        sb_append(&tmp, 名);
+        free(call->name);
+        call->name = sb_take(&tmp);
+    } else {
+        call->name = str_dup(名);
+    }
+}
+
 static int 处理增量(cJSON *chunk, LLMResult *r, int *finished,
                      void (*on_thinking)(const char *, void *),
                      void (*on_content)(const char *, void *),
@@ -548,16 +563,7 @@ static int 处理增量(cJSON *chunk, LLMResult *r, int *finished,
                     cJSON *name = cJSON_GetObjectItem(fn, "name");
                     if (name && !cJSON_IsNull(name) && !cJSON_IsString(name)) return 0;
                     if (cJSON_IsString(name) && name->valuestring && name->valuestring[0]) {
-                        if (call->name) {
-                            StrBuf tmp;
-                            sb_init(&tmp);
-                            sb_append(&tmp, call->name);
-                            sb_append(&tmp, name->valuestring);
-                            free(call->name);
-                            call->name = sb_take(&tmp);
-                        } else {
-                            call->name = str_dup(name->valuestring);
-                        }
+                        接工具名(call, name->valuestring);
                         if (!call->name) return 0;
                     }
                     cJSON *args = cJSON_GetObjectItem(fn, "arguments");

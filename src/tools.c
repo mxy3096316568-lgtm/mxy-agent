@@ -16,7 +16,7 @@
 #define _GNU_SOURCE
 #endif
 #include "tools.h"
-#include "core.h"
+#include "session.h"
 #include "kits.h"
 #include "llm.h"
 #include "util.h"
@@ -1000,6 +1000,23 @@ int 点名路径写入(const char *s) {
     return 命中;
 }
 
+/* 9.1.21（批 4-3）：命令里有 sed/awk/python 这类「看起来像只读的读法」又点了
+ * 保护路径，而整条命令并不是纯字面量只读 → 算绕闸，直接拦。原内联版搬出来。 */
+static int 读法绕闸(const char *cmd) {
+    if (!含保护标记(cmd)) return 0;
+    const char *guarded[] = {"sed", "awk", "find", "sort", "uniq", "cut", "python", "python3", "xargs", NULL};
+    for (int i = 0; guarded[i]; i++) {
+        size_t n = strlen(guarded[i]);
+        for (const char *p = cmd; (p = strstr(p, guarded[i])) != NULL; p += n) {
+            if ((p == cmd || strchr(" /\t\n;&|'\"", p[-1])) &&
+                (!p[n] || strchr(" \t\n;'\"", p[n])) && !literal_inspection(cmd)) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 static int kernel_lock_hit_原样(const char *cmd) {
     if (!cmd || !*cmd) return 0;
     if (getenv("MXY_KERNEL_UNLOCK")) return 0;
@@ -1007,18 +1024,7 @@ static int kernel_lock_hit_原样(const char *cmd) {
     char *bare = 去引号副本(cmd);
     /* Inspection of protected paths is limited to literal read-only forms,
      * including when the file name itself was quoted in the command. */
-    if (含保护标记(cmd)) {
-        const char *guarded[] = {"sed", "awk", "find", "sort", "uniq", "cut", "python", "python3", "xargs", NULL};
-        for (int i = 0; guarded[i]; i++) {
-            size_t n = strlen(guarded[i]);
-            for (const char *p = cmd; (p = strstr(p, guarded[i])) != NULL; p += n) {
-                if ((p == cmd || strchr(" /\t\n;&|'\"", p[-1])) &&
-                    (!p[n] || strchr(" \t\n;'\"", p[n])) && !literal_inspection(cmd)) {
-                    free(bare); return 1;
-                }
-            }
-        }
-    }
+    if (读法绕闸(cmd)) { free(bare); return 1; }
     int 碰 = 含保护标记(bare);
     if (!碰) { free(bare); return 0; }
 
