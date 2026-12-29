@@ -250,12 +250,23 @@ static int set_str(char *dst, size_t size, const char *val) {
 }
 
 /* 返回 1 已识别、0 未知键、-1 值有误。保留对扩展键的兼容。 */
-static int apply_kv(Config *c, const char *key, const char *val) {
+/* 文本键：直接拷进字段。认了返回 1、值有误 -1、不认识 0。
+ * 从 apply_kv 拆出来的，逻辑一字未改。 */
+static int apply_kv_文本(Config *c, const char *key, const char *val) {
     if (!strcmp(key, "API_KEY")) return set_str(c->api_key, sizeof(c->api_key), val);
     if (!strcmp(key, "ENDPOINT")) return set_str(c->endpoint, sizeof(c->endpoint), val);
     if (!strcmp(key, "MODEL")) return set_str(c->model, sizeof(c->model), val);
     if (!strcmp(key, "REASONING")) return set_str(c->reasoning, sizeof(c->reasoning), val);
     if (!strcmp(key, "CURL")) return set_str(c->curl, sizeof(c->curl), val);
+    if (!strcmp(key, "WORKSPACE")) return set_str(c->workspace, sizeof(c->workspace), val);
+    if (!strcmp(key, "UI_STYLE")) return set_str(c->ui_style, sizeof(c->ui_style), val);
+    if (!strcmp(key, "HOOKS_DIR")) return set_str(c->hooks_dir, sizeof(c->hooks_dir), val);
+    return 0;
+}
+
+/* 数值键：整数 / 小数夹取，INBOX 那个门也在这里。
+ * 认了返回 1、值有误 -1、不认识 0。从 apply_kv 拆出来的，逻辑一字未改。 */
+static int apply_kv_数值(Config *c, const char *key, const char *val) {
     if (!strcmp(key, "TEMPERATURE") || !strcmp(key, "温度")) {
         if (!*val) { c->temperature = -1.0; return 1; }
         return parse_ratio(val, 0.0, 2.0, &c->temperature);
@@ -264,8 +275,6 @@ static int apply_kv(Config *c, const char *key, const char *val) {
         if (!*val) { c->max_tokens = 0; return 1; }
         return parse_int(val, 1, 2000000, &c->max_tokens);
     }
-    if (!strcmp(key, "WORKSPACE")) return set_str(c->workspace, sizeof(c->workspace), val);
-    if (!strcmp(key, "UI_STYLE")) return set_str(c->ui_style, sizeof(c->ui_style), val);
     if (!strcmp(key, "CONTEXT_K")) return parse_int(val, 1, 1000000, &c->context_k);
     if (!strcmp(key, "MAX_TURNS")) return parse_int(val, 1, 1000, &c->max_turns);
     if (!strcmp(key, "只读报警")) return parse_int(val, 0, 200, &c->只读报警);
@@ -290,12 +299,16 @@ static int apply_kv(Config *c, const char *key, const char *val) {
     if (!strcmp(key, "REQUEST_TIMEOUT")) return parse_int(val, 10, 3600, &c->request_timeout);
     if (!strcmp(key, "HOOK_TIMEOUT")) return parse_int(val, 100, 600000, &c->hook_timeout);
     if (!strcmp(key, "HANDOFF_MAX_BYTES")) return parse_int(val, 1000, 400000, &c->handoff_max_bytes);
-    if (!strcmp(key, "HOOKS_DIR")) return set_str(c->hooks_dir, sizeof(c->hooks_dir), val);
     if (!strcmp(key, "MAX_TOOL_OUTPUT")) return parse_int(val, 1000, 1000000, &c->max_tool_output);
     if (!strcmp(key, "PROMPT_AT")) return parse_ratio(val, 0.1, 0.9, &c->prompt_at);
     if (!strcmp(key, "CLEAN_AT")) return parse_ratio(val, 0.1, 0.95, &c->clean_at);
     if (!strcmp(key, "ARCHIVE_AT")) return parse_ratio(val, 0.1, 0.98, &c->archive_at);
+    return 0;
+}
 
+/* 开关键：一组开关字段共用 config_parse_bool。
+ * 认了返回 1、值有误 -1、不认识 0。从 apply_kv 拆出来的，逻辑一字未改。 */
+static int apply_kv_开关(Config *c, const char *key, const char *val) {
     int *flag;
     if (!strcmp(key, "AUTO_TITLE")) flag = &c->auto_title;
     else if (!strcmp(key, "VISION")) flag = &c->vision;
@@ -306,6 +319,16 @@ static int apply_kv(Config *c, const char *key, const char *val) {
     else return 0;
     *flag = config_parse_bool(val, -1);
     return *flag < 0 ? -1 : 1;
+}
+
+/* 返回 1 已识别、0 未知键、-1 值有误。保留对扩展键的兼容。
+ * 键分三类：文本 / 数值 / 开关，各查一摊，谁认了谁返回。 */
+static int apply_kv(Config *c, const char *key, const char *val) {
+    int r = apply_kv_文本(c, key, val);
+    if (r) return r;
+    r = apply_kv_数值(c, key, val);
+    if (r) return r;
+    return apply_kv_开关(c, key, val);
 }
 
 /* 打开后核对同一个文件。替换成 FIFO 或目录时也应立即返回。 */
