@@ -493,7 +493,8 @@ static void 处理钩子退出(const 钩子运行 *r, int st) {
             snprintf(path, sizeof(path), "%s/.mxy/retry.txt", h);
             char *内容 = read_file_limited(path, 4095, NULL, NULL);
             if (内容) {
-                char *第一行 = strtok(内容, "\r\n");
+                char *保存 = NULL;
+                char *第一行 = strtok_r(内容, "\r\n", &保存);
                 char *净 = 第一行 ? str_trim_inplace(第一行) : NULL;
                 if (净 && *净) snprintf(文, sizeof(文), "%s", 净);
                 free(内容);
