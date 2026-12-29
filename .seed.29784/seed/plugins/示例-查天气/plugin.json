@@ -1,0 +1,13 @@
+{
+  "name": "查天气",
+  "description": "查城市天气（示例插件：换成你自己的脚本即可）",
+  "command": "echo \"收到参数：$MXY_PLUGIN_ARGS\"",
+  "confirm": false,
+  "params": {
+    "type": "object",
+    "properties": {
+      "city": {"type": "string", "description": "城市名"}
+    },
+    "required": ["city"]
+  }
+}

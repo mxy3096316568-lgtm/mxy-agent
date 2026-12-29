@@ -19,12 +19,78 @@ warn() { echo "${YELLOW}!${RESET} $*"; }
 err()  { echo "${RED}✗${RESET} $*"; }
 title() { echo; echo "${BLUE}━━━ $* ━━━${RESET}"; }
 
+# ---------- 升级备份 / 回滚（9.1.20 批 5-3） ----------
+# 每次安装前把「工作区配置」和「~/.mxy 状态文件」打包存一份，装坏了能退回去。
+# 用法：bash deploy.sh --rollback [时间戳]   （不给时间戳就用最近一份）
+备份根() { printf '%s\n' "$HOME/.mxy/升级备份"; }
+
+打升级备份() {
+    _root=$(备份根)
+    if [ ! -d "$WORKSPACE/配置" ] && [ ! -d "$HOME/.mxy" ]; then return 0; fi
+    mkdir -p "$_root" || return 0
+    _ts=$(date +%Y%m%d-%H%M%S)
+    _dir="$_root/$_ts"
+    mkdir -p "$_dir" || return 0
+    if [ -d "$WORKSPACE/配置" ]; then
+        tar -czf "$_dir/配置.tar.gz" -C "$WORKSPACE" 配置 2>/dev/null || { rm -rf -- "$_dir"; return 0; }
+    fi
+    if [ -d "$HOME/.mxy" ]; then
+        ( cd "$HOME/.mxy" && find . -maxdepth 1 -type f ! -name '*.log' -print0 \
+            | tar --null -cf - -T - 2>/dev/null | gzip > "$_dir/home.tgz" ) || true
+    fi
+    printf '%s\n' "$_ts" > "$_root/最新" 2>/dev/null || true
+    ls -1t "$_root" 2>/dev/null | grep -E '^[0-9]{8}-[0-9]{6}$' | tail -n +6 | while read -r _old; do
+        rm -rf -- "$_root/$_old"
+    done
+    ok "升级前已备份：$_dir"
+}
+
+回滚() {
+    _root=$(备份根)
+    _want="${1:-}"
+    if [ -z "$_want" ] || [ "$_want" = "latest" ]; then
+        _want=$(cat "$_root/最新" 2>/dev/null || true)
+    fi
+    if [ -z "$_want" ] || [ ! -d "$_root/$_want" ]; then
+        err "找不到升级备份：${_want:-（没有）}"
+        ls -1 "$_root" 2>/dev/null | grep -E '^[0-9]{8}-[0-9]{6}$' | sed 's/^/    /'
+        exit 1
+    fi
+    _dir="$_root/$_want"
+    title "回滚到 $_want 之前"
+    if [ -f "$_dir/配置.tar.gz" ]; then
+        _keep="$WORKSPACE/配置-回滚前-$(date +%Y%m%d-%H%M%S)"
+        if [ -d "$WORKSPACE/配置" ]; then mv -- "$WORKSPACE/配置" "$_keep" || true; fi
+        tar -xzf "$_dir/配置.tar.gz" -C "$WORKSPACE" && ok "已恢复 配置/（回滚前那份另存在 $_keep）"
+    else
+        warn "这份备份里没有 配置.tar.gz，工作区配置没动"
+    fi
+    if [ -f "$_dir/home.tgz" ]; then
+        tar -xzf "$_dir/home.tgz" -C "$HOME/.mxy" && ok "已恢复 ~/.mxy 的状态文件"
+    fi
+    # 程序本体优先找 PREFIX 里的（Termux 固定位置），找不到再走 PATH
+    _bin="${PREFIX:-/data/data/com.termux/files/usr}/bin/mxy"
+    if [ ! -f "$_bin" ]; then _bin=$(command -v mxy 2>/dev/null || true); fi
+    if [ -n "$_bin" ] && [ -f "$_bin.bak" ]; then
+        cp -p -- "$_bin" "$_bin.回滚前" 2>/dev/null || true
+        mv -f -- "$_bin.bak" "$_bin"
+        ok "程序本体换回上一版：$("$_bin" --版本 2>/dev/null || echo '？')"
+    else
+        warn "没找到 mxy.bak，程序本体没动（只有配置回去了）"
+    fi
+}
+
+
 # 参数
 MODE=install
 WS_ARG=""
+RB_TARGET=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --update)             MODE=update; shift ;;
+        --rollback)
+            MODE=rollback; shift
+            if [ $# -gt 0 ] && [[ $1 != -* ]]; then RB_TARGET="$1"; shift; fi ;;
         --工作区|--workspace)
             if [ $# -lt 2 ] || [ -z "$2" ] || [[ $2 == --* ]]; then
                 err "$1 需要工作区路径" >&2
@@ -32,7 +98,7 @@ while [ $# -gt 0 ]; do
             fi
             WS_ARG="$2"; shift 2 ;;
         -h|--help)
-            echo "用法：bash deploy.sh [--工作区 /路径] [--update]"
+            echo "用法：bash deploy.sh [--工作区 /路径] [--update] [--rollback [时间戳]]"
             exit 0 ;;
         *) err "未知参数 $1" >&2; exit 2 ;;
     esac
@@ -48,6 +114,14 @@ if [ "$MODE" = "update" ]; then
     say "--update 跳过工作区部署，仅更新程序"
     exit 0
 fi
+
+if [ "$MODE" = "rollback" ]; then
+    回滚 "$RB_TARGET"
+    exit 0
+fi
+
+# 装新版之前先备份（装坏了用 --rollback 退回去）
+打升级备份
 
 # ---------- 建工作区 ----------
 title "工作区 $WORKSPACE"
@@ -507,9 +581,9 @@ if [ -f "$PKG_DIR/pkg/seed.tar.gz" ]; then
             _seeded=$((_seeded + 1))
         done < <(find "$SEED_TMP/seed" -type f -print0 | sort -z)
         # 权限：脚本必须可执行
-        find "$WORKSPACE/自动化" -type f \( -name '*.sh' -o -name '*.py' \) -exec chmod 0700 {} + 2>/dev/null
-        find "$WORKSPACE/123云盘" -type f \( -name '*.sh' -o -name '*.py' \) -exec chmod 0700 {} + 2>/dev/null
-        find "$WORKSPACE/阿里云OSS" -type f \( -name '*.sh' -o -name '*.py' \) -exec chmod 0700 {} + 2>/dev/null
+        find "$WORKSPACE/自动化" -type f \( -name '*.sh' -o -name '*.py' \) -exec chmod 0700 {} + 2>/dev/null || true
+        find "$WORKSPACE/123云盘" -type f \( -name '*.sh' -o -name '*.py' \) -exec chmod 0700 {} + 2>/dev/null || true
+        find "$WORKSPACE/阿里云OSS" -type f \( -name '*.sh' -o -name '*.py' \) -exec chmod 0700 {} + 2>/dev/null || true
         ok "已铺入 $_seeded 个新文件，更新 $_baked 个（旧版留 .bak，配置不覆盖）"
     else
         warn "seed 解包失败，跳过"

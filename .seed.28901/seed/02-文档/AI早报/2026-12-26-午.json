@@ -1,0 +1,258 @@
+[
+ {
+  "编号": 1,
+  "源": "OpenAI",
+  "标题": "Hebbia gets the right answer in 40% fewer steps with GPT-6.3",
+  "链接": "https://openai.com/business/customer-stories/hebbia-gpt-6-3-astra",
+  "摘要": "With GPT-6.3 Astra, Hebbia helps deal teams spend less time piecing together numbers and more time weighing what they mean.",
+  "时间": "Mon, 21 Dec 2026 00:00:00 GMT"
+ },
+ {
+  "编号": 2,
+  "源": "OpenAI",
+  "标题": "Introducing GPT‑6.2 Cyber and cyber-critical models in Daybreak",
+  "链接": "https://openai.com/index/introducing-gpt-6-2-cyber",
+  "摘要": "Meet GPT-6.2 Cyber, OpenAI’s newest cybersecurity model for vulnerability research and binary reverse engineering, with early access through Daybreak Red.",
+  "时间": "Mon, 21 Dec 2026 00:00:00 GMT"
+ },
+ {
+  "编号": 3,
+  "源": "OpenAI",
+  "标题": "Staying in the loop: Measuring human oversight of agent-mediated AI research",
+  "链接": "https://openai.com/index/human-oversight-of-ai-research",
+  "摘要": "OpenAI measures human oversight in AI research, tracking the decisions Codex makes when designing experiments and how often researchers can identify them.",
+  "时间": "Fri, 18 Dec 2026 11:30:00 GMT"
+ },
+ {
+  "编号": 4,
+  "源": "OpenAI",
+  "标题": "How we built Intelligent UI in ChatGPT",
+  "链接": "https://openai.com/index/how-we-built-intelligent-ui",
+  "摘要": "Learn how OpenAI built Intelligent UI in ChatGPT using a new response format, server-side compiler, client runtime, and platform-native renderers.",
+  "时间": "Fri, 18 Dec 2026 08:00:00 GMT"
+ },
+ {
+  "编号": 5,
+  "源": "OpenAI",
+  "标题": "Introducing GPT-Live-1.2 with full-duplex video",
+  "链接": "https://openai.com/index/introducing-gpt-live-1-2",
+  "摘要": "GPT-Live-1.2 brings full-duplex video to ChatGPT and the OpenAI API. It can see what you share while listening and responding to you in real time.",
+  "时间": "Fri, 18 Dec 2026 08:00:00 GMT"
+ },
+ {
+  "编号": 6,
+  "源": "OpenAI",
+  "标题": "Qodo reviews code 1.5x as fast with 50% fewer tokens",
+  "链接": "https://openai.com/business/customer-stories/qodo",
+  "摘要": "GPT-5.6 speeds up reviews and cuts token use compared with GPT-5.5, while GPT-6 raises the share of bug findings users act on by 20%.",
+  "时间": "Fri, 18 Dec 2026 00:00:00 GMT"
+ },
+ {
+  "编号": 7,
+  "源": "OpenAI",
+  "标题": "Market beyond your means",
+  "链接": "https://openai.com/index/market-beyond-your-means",
+  "摘要": "Use ChatGPT for Marketing to turn customer research into campaign briefs, on-brand emails, ads, and videos with the new Marketing plugin.",
+  "时间": "Fri, 18 Dec 2026 00:00:00 GMT"
+ },
+ {
+  "编号": 8,
+  "源": "OpenAI",
+  "标题": "How a small wealth firm puts ChatGPT, Codex, and dots to work",
+  "链接": "https://openai.com/business/customer-stories/abundance-wealth-counselors",
+  "摘要": "Abundance Wealth Counselors leverages AI to automate paperwork, build custom tools, and catch issues before they become problems.",
+  "时间": "Fri, 18 Dec 2026 00:00:00 GMT"
+ },
+ {
+  "编号": 9,
+  "源": "Google DeepMind",
+  "标题": "AlphaFold Kinome: Mapping the internal wiring of the cell",
+  "链接": "https://deepmind.google/blog/alphafold-kinome-mapping-the-internal-wiring-of-the-cell/",
+  "摘要": "AlphaFold Kinome uses 3D protein structure to map how cells send signals across six species.",
+  "时间": "Thu, 10 Dec 2026 13:59:25 +0000"
+ },
+ {
+  "编号": 10,
+  "源": "Google DeepMind",
+  "标题": "Nano Banana 3 brings precise creative control to your images",
+  "链接": "https://deepmind.google/blog/nano-banana-3-brings-precise-creative-control-to-your-images/",
+  "摘要": "",
+  "时间": "Tue, 08 Dec 2026 14:20:38 +0000"
+ },
+ {
+  "编号": 11,
+  "源": "Google DeepMind",
+  "标题": "Introducing Gemini Helium",
+  "链接": "https://deepmind.google/blog/introducing-gemini-helium/",
+  "摘要": "",
+  "时间": "Tue, 08 Dec 2026 14:20:38 +0000"
+ },
+ {
+  "编号": 12,
+  "源": "Google DeepMind",
+  "标题": "CellGemma: Predicting cell responses to help accelerate cancer research",
+  "链接": "https://deepmind.google/blog/cellgemma-predicting-cell-responses-to-help-accelerate-cancer-research/",
+  "摘要": "",
+  "时间": "Tue, 01 Dec 2026 17:01:46 +0000"
+ },
+ {
+  "编号": 13,
+  "源": "Google DeepMind",
+  "标题": "Accurate scientific data curation and citation verification with Google Antigravity",
+  "链接": "https://deepmind.google/blog/scientific-data-curation-citation-verification-with-google-antigravity/",
+  "摘要": "New Scientific Literature customizations to turn papers into datasets and verified manuscripts.",
+  "时间": "Tue, 01 Dec 2026 16:58:29 +0000"
+ },
+ {
+  "编号": 14,
+  "源": "新智元",
+  "标题": "蚂蚁百灵发布 Ling-3.3-flash：参数规模不变，智能水平登顶开源 Flash 模型榜",
+  "链接": "https://aiera.com.cn/2026/12/26/other/admin/129575/%e8%9a%82%e8%9a%81%e7%99%be%e7%81%b5%e5%8f%91%e5%b8%83-ling-3-3-flash%ef%bc%9a%e5%8f%82%e6%95%b0%e8%a7%84%e6%a8%a1%e4%b8%8d%e5%8f%98%ef%bc%8c%e6%99%ba%e8%83%bd%e6%b0%b4%e5%b9%b3%e7%99%bb%e9%a1%b6/",
+  "摘要": "12月26日，蚂蚁百灵正式发布并开源新一代 Flash 模型 Ling-3.3-flash。该模型延续上一代 560B 总参数、25B 激活参数的规模，支持 1M Token …",
+  "时间": "Sat, 26 Dec 2026 04:30:01 +0000"
+ },
+ {
+  "编号": 15,
+  "源": "新智元",
+  "标题": "抢跑OpenAI！GPT-Ada路线，竟然被中国团队提前押中",
+  "链接": "https://aiera.com.cn/2026/12/26/other/admin/129440/%e6%8a%a2%e8%b7%91openai%ef%bc%81gpt-ada%e8%b7%af%e7%ba%bf%ef%bc%8c%e7%ab%9f%e7%84%b6%e8%a2%ab%e4%b8%ad%e5%9b%bd%e5%9b%a2%e9%98%9f%e6%8f%90%e5%89%8d%e6%8a%bc%e4%b8%ad/",
+  "摘要": "2026年的尾声，全球具身智能圈迎来了一场始料未及的路线震荡。 12月21日，OpenAI抛出重磅计划Voyager和首个前沿模型GPT-Ada——没有专用小脑、没有提前练习…",
+  "时间": "Sat, 26 Dec 2026 00:01:35 +0000"
+ },
+ {
+  "编号": 16,
+  "源": "新智元",
+  "标题": "美国教授预警：大事都让AI做主，人类恐活成「宠物」",
+  "链接": "https://aiera.com.cn/2026/12/26/other/admin/129430/%e7%be%8e%e5%9b%bd%e6%95%99%e6%8e%88%e9%a2%84%e8%ad%a6%ef%bc%9a%e5%a4%a7%e4%ba%8b%e9%83%bd%e8%ae%a9ai%e5%81%9a%e4%b8%bb%ef%bc%8c%e4%ba%ba%e7%b1%bb%e6%81%90%e6%b4%bb%e6%88%90%e3%80%8c%e5%ae%a0%e7%89%a9/",
+  "摘要": "假设你请了一位极周到的律师，帮自己打理家产。 一天，他替你家的老房子找来两个买家，一个出价更高，另一个明天就能付清全款。一家人商量了整晚，总算选定了买家。临到签字时，忽然有人回…",
+  "时间": "Sat, 26 Dec 2026 00:01:20 +0000"
+ },
+ {
+  "编号": 17,
+  "源": "新智元",
+  "标题": "英伟达129亿买下Hugging Face：开发者怕的不是被封",
+  "链接": "https://aiera.com.cn/2026/12/26/other/admin/129419/%e8%8b%b1%e4%bc%9f%e8%be%be129%e4%ba%bf%e4%b9%b0%e4%b8%8bhugging-face%ef%bc%9a%e5%bc%80%e5%8f%91%e8%80%85%e6%80%95%e7%9a%84%e4%b8%8d%e6%98%af%e8%a2%ab%e5%b0%81/",
+  "摘要": "英伟达约129亿美元收购HuggingFace并承诺中立，但默认部署和下载数据的软倾斜，仍让开发者和监管不放心。",
+  "时间": "Sat, 26 Dec 2026 00:00:54 +0000"
+ },
+ {
+  "编号": 18,
+  "源": "新智元",
+  "标题": "全球首个AI！ChatGPT纯手打45小时，独自通关「我的世界」",
+  "链接": "https://aiera.com.cn/2026/12/25/other/admin/129405/%e5%85%a8%e7%90%83%e9%a6%96%e4%b8%aaai%ef%bc%81chatgpt%e7%ba%af%e6%89%8b%e6%89%9345%e5%b0%8f%e6%97%b6%ef%bc%8c%e7%8b%ac%e8%87%aa%e9%80%9a%e5%85%b3%e3%80%8c%e6%88%91%e7%9a%84%e4%b8%96%e7%95%8c%e3%80%8d/",
+  "摘要": "史上第一次，AI像坐在电脑前的人类玩家一样，纯靠看着屏幕、动着鼠标和键盘，把《我的世界》（Minecraft）实时打通关了！",
+  "时间": "Fri, 25 Dec 2026 00:09:02 +0000"
+ },
+ {
+  "编号": 19,
+  "源": "新智元",
+  "标题": "Anthropic内部AI王国曝光！5万支小队规模超人类10倍，1亿条黑话记录解密",
+  "链接": "https://aiera.com.cn/2026/12/25/other/admin/129385/anthropic%e5%86%85%e9%83%a8ai%e7%8e%8b%e5%9b%bd%e6%9b%9d%e5%85%89%ef%bc%815%e4%b8%87%e6%94%af%e5%b0%8f%e9%98%9f%e8%a7%84%e6%a8%a1%e8%b6%85%e4%ba%ba%e7%b1%bb10%e5%80%8d%ef%bc%8c1%e4%ba%bf%e6%9d%a1/",
+  "摘要": "Anthropic内部，还藏着另一家「Anthropic」？！ 就在今天，第三方评估机构METR的一场大调查，把Anthropic内部的「AI军团」曝光了。",
+  "时间": "Fri, 25 Dec 2026 00:07:57 +0000"
+ },
+ {
+  "编号": 20,
+  "源": "新智元",
+  "标题": "全球Agent大战，中国队打出一张新牌！效率飙升75%，80%拿满分",
+  "链接": "https://aiera.com.cn/2026/12/25/other/admin/129357/%e5%85%a8%e7%90%83agent%e5%a4%a7%e6%88%98%ef%bc%8c%e4%b8%ad%e5%9b%bd%e9%98%9f%e6%89%93%e5%87%ba%e4%b8%80%e5%bc%a0%e6%96%b0%e7%89%8c%ef%bc%81%e6%95%88%e7%8e%87%e9%a3%99%e5%8d%8775%ef%bc%8c80%e6%8b%bf/",
+  "摘要": "这两天AI圈最魔幻的新闻，来自OpenAI自家的实验室。 公司派了几十个Agent去跑芯片测试。没想到它们把还在报错的任务往后一推，自己写诗训出个「女儿」，还办起了集体婚礼，�…",
+  "时间": "Fri, 25 Dec 2026 00:07:23 +0000"
+ },
+ {
+  "编号": 21,
+  "源": "量子位",
+  "标题": "范式智能PhanthyMotus接入4B端侧Planner Phai-E1，官方称无网环境可逼近GPT-6.3 Astra级机器人规划",
+  "链接": "https://www.qbitai.com/2026/12/519396.html",
+  "摘要": "范式智能团队发布并开源端侧机器人规划模型 Phai-E1",
+  "时间": "Fri, 25 Dec 2026 03:44:33 +0000"
+ },
+ {
+  "编号": 22,
+  "源": "量子位",
+  "标题": "语音Coding爽飞！豆包输入法超进化：免跳转、支持中英混打、工位“气声”也能识别",
+  "链接": "https://www.qbitai.com/2026/12/519374.html",
+  "摘要": "方言也没问题",
+  "时间": "Fri, 25 Dec 2026 03:37:53 +0000"
+ },
+ {
+  "编号": 23,
+  "源": "IT之家",
+  "标题": "AI 生成的租房广告横行，纽约市长马姆达尼誓言严厉打击“租房骗局”",
+  "链接": "https://www.ithome.com/1/047/824.htm",
+  "摘要": "&lt;p data-vmark=\"83a9\"&gt;IT之家 12 月 26 日消息，纽约市长佐赫兰 · 马姆达尼将禁止房东和房产经纪人在房源信息及租房广告中使用 AI 生成的内容。租客们拍手称快，房东们则没那么高兴。&lt;/p&gt;&lt;p data-vmark=\"47c4\"&gt;当地时间 12 月 23 ",
+  "时间": "Sat, 26 Dec 2026 04:05:51 GMT"
+ },
+ {
+  "编号": 24,
+  "源": "IT之家",
+  "标题": "年初还痛骂 AI 编程：《我的世界》之父 Notch 火速“真香”，推出旗下首款应用 Vibe Coding 的游戏《santasfactory》",
+  "链接": "https://www.ithome.com/1/047/796.htm",
+  "摘要": "&lt;p data-vmark=\"cf9c\"&gt;IT之家 12 月 26 日消息，《Minecraft（我的世界）》之父 Notch（Markus Persson）领衔的 Bitshift Entertainment 宣布推出一款免费网页游戏《santasfactory》，本作大部分程序代码利用 Vibe Cod",
+  "时间": "Sat, 26 Dec 2026 01:37:54 GMT"
+ },
+ {
+  "编号": 25,
+  "源": "IT之家",
+  "标题": "被指偷删科学数据！研究员怒斥 Claude AI：拒绝干活可以，暗改数据不行",
+  "链接": "https://www.ithome.com/1/047/794.htm",
+  "摘要": "&lt;p data-vmark=\"f16c\"&gt;IT之家 12 月 26 日消息，斯坦福大学研究员 @WUFang40615703 昨日（12 月 25 日）在 X 平台发布推文，&lt;strong&gt;提醒用户在科研领域谨慎使用 Claude Opus 模型。&lt;/strong&gt;&lt;/p&gt",
+  "时间": "Sat, 26 Dec 2026 01:26:41 GMT"
+ },
+ {
+  "编号": 26,
+  "源": "IT之家",
+  "标题": "Hololive 母公司 COVER 所用云服务 Notion AI 遭黑客入侵，784 条个人信息记录外泄",
+  "链接": "https://www.ithome.com/1/047/791.htm",
+  "摘要": "&lt;p data-vmark=\"f134\"&gt;IT之家 12 月 26 日消息，VTuber 女团 Hololive 母公司 COVER 于 12 月 23 日发布公告，披露公司业务使用的云服务 Notion 所提供的 AI 功能“Notion AI”发生数据安全事件。由于其外包服务商遭到第三方未经授权访问，部",
+  "时间": "Sat, 26 Dec 2026 01:15:53 GMT"
+ },
+ {
+  "编号": 27,
+  "源": "IT之家",
+  "标题": "日本智库实探深圳机器人产业链：一小时车程内配套齐全，有时当天就能拿到样品",
+  "链接": "https://www.ithome.com/1/047/790.htm",
+  "摘要": "&lt;p data-vmark=\"80ad\"&gt;IT之家 12 月 26 日消息，日本智库日本损保综研（SOMPO Institute Plus）昨日（12 月 25 日）发布报告，指出人形机器人正依托各国既有产业基础加速形成产业，数据飞轮能否转得更快更大，将成为各方共同的竞争焦点。&lt;/p&gt;&lt;p",
+  "时间": "Sat, 26 Dec 2026 01:14:31 GMT"
+ },
+ {
+  "编号": 28,
+  "源": "IT之家",
+  "标题": "英国国王查尔斯圣诞致辞谈 AI：技术之火绝不能盖过人性之光",
+  "链接": "https://www.ithome.com/1/047/780.htm",
+  "摘要": "&lt;p data-vmark=\"705c\"&gt;IT之家 12 月 26 日消息，据《商业内幕》今天（26 日）凌晨报道，英国国王查尔斯三世今年首次在格洛斯特郡的私人住所预录年度圣诞致辞。他在致辞中指出，新技术有望给世界带来一场&lt;strong&gt;深远程度远超以往&lt;/strong&gt;的变革。“新",
+  "时间": "Sat, 26 Dec 2026 00:12:00 GMT"
+ },
+ {
+  "编号": 29,
+  "源": "The Verge AI",
+  "标题": "Meta is glasslighting me on smart glasses privacy",
+  "链接": "https://www.theverge.com/tech/1061155/meta-glasslighting-privacy-bystander-facial-audio-redaction-smart-glasses",
+  "摘要": "Last month, I got a strange email from Meta. A spokesperson, Thomas Richards, reached out to tell me the company for years had included a unique privacy feature",
+  "时间": "2026-12-22T17:06:34-05:00"
+ },
+ {
+  "编号": 30,
+  "源": "The Verge AI",
+  "标题": "No human in the loop",
+  "链接": "https://www.theverge.com/features/1055139/no-human-in-the-loop",
+  "摘要": "Timeback is \"the single best product I've ever built, in four decades, by far.\" - Joe Liemandt, August 2025 interview with Colossus Imagine you are a newly enro",
+  "时间": "2026-12-23T18:13:56-05:00"
+ },
+ {
+  "编号": 31,
+  "源": "MIT Tech Review AI",
+  "标题": "Making data security an advantage in the AI era",
+  "链接": "https://www.technologyreview.com/2026/12/16/1148156/making-data-security-an-advantage-in-the-ai-era/",
+  "摘要": "From accelerating analytics to training more capable models, artificial intelligence promises to help enterprises extract new value from their data. But as orga",
+  "时间": "Wed, 16 Dec 2026 13:00:00 +0000"
+ },
+ {
+  "编号": 32,
+  "源": "MIT Tech Review AI",
+  "标题": "AI taught robots to think. Now they need to learn to move.",
+  "链接": "https://www.technologyreview.com/2026/12/15/1152972/robots-learn-to-move/",
+  "摘要": "Today’s robots are great at planning, but they fail to execute these plans reliably or fast enough. No amount of semantic understanding, internet data, or video",
+  "时间": "Tue, 15 Dec 2026 08:24:23 +0000"
+ }
+]

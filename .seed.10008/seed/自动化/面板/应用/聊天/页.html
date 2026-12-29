@@ -1,0 +1,214 @@
+<div class="card">
+  <h2>对话 <span id="在线" style="float:right;font-size:11px;letter-spacing:0"></span></h2>
+  <div id="流水" style="display:flex;flex-direction:column;gap:10px;padding:2px"></div>
+
+  <!-- 转圈：MXY 在想/在跑工具时显示，干完自动消失 -->
+  <div id="忙" style="display:none;align-items:center;gap:9px;margin-top:10px;
+       font-size:13px;color:var(--dim)">
+    <span class="圈"></span>
+    <span id="忙说">思考中</span>
+  </div>
+</div>
+
+<style>
+/* 转圈：只有边框在转，中间是空的，比整圈发光省电 */
+@keyframes 转 { to { transform: rotate(360deg); } }
+.圈 {
+  width: 15px; height: 15px; flex: 0 0 auto;
+  border: 2px solid rgba(34,211,238,.22);
+  border-top-color: #22d3ee;
+  border-radius: 50%;
+  animation: 转 .8s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) { .圈 { animation-duration: 2.4s; } }
+</style>
+
+<div class="card">
+  <h2>发一句</h2>
+  <textarea id="说" rows="2" placeholder="说点什么…"
+    style="width:100%;box-sizing:border-box;background:var(--surf);color:var(--fg);
+           border:1px solid var(--line);border-radius:13px;padding:11px 13px;
+           font:inherit;font-size:15px;resize:vertical;outline:none"></textarea>
+
+  <div style="display:flex;align-items:center;gap:10px;margin-top:10px">
+    <label for="图" style="flex:0 0 auto;background:var(--surf);border:1px solid var(--line);
+      border-radius:13px;padding:11px 15px;font-size:14px;cursor:pointer">📎 图</label>
+    <input id="图" type="file" accept="image/*" multiple style="display:none">
+    <span id="附件" style="flex:1;font-size:12px;color:var(--dim);min-width:0;
+      overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span>
+    <button id="发" style="flex:0 0 auto;background:linear-gradient(135deg,#22d3ee,#e879f9);
+      color:#06101a;border:0;border-radius:13px;padding:12px 22px;font:inherit;
+      font-size:15px;font-weight:600;cursor:pointer">发</button>
+  </div>
+  <div id="提示" style="font-size:12px;color:var(--dim);margin-top:10px;min-height:16px">就绪</div>
+</div>
+
+<script>
+window.报 = function (s, 坏) {
+  var p = document.getElementById("提示");
+  if (!p) { if (window.壳报) window.壳报(s, 坏); return; }   /* 离开聊天页后兜底 */
+  p.textContent = s || "";
+  p.style.color = 坏 ? "#ff6b6b" : "#8b93a3";
+};
+window.onerror = function (m, u, l) {
+  window.报("脚本错误：" + m + "（第 " + l + " 行）", true);
+  return false;
+};
+</script>
+
+<script>
+window.挂载 = function (根, 工具) {
+  const 每 = 工具.每, 每次可见 = 工具.每次可见, 实时 = 工具.实时, api = 工具.api;
+  var $id = 工具.$id;
+  var 框 = $id("说"), 键 = $id("发"), 流 = $id("流水"),
+      在线 = $id("在线"), 图 = $id("图"), 附件 = $id("附件"),
+      忙 = $id("忙"), 忙说 = $id("忙说");
+  报("脚本已就绪 v3", false);
+  if (!框 || !键 || !流) { 报("页面元素没找到：" + [!!框, !!键, !!流].join(","), true); return; }
+
+  var 已选 = [], 正在发 = false, 上次签名 = "";
+
+  function 气泡(角色, 文字, 时间) {
+    var 我 = 角色 === "你";
+    var d = document.createElement("div");
+    d.style.cssText = "max-width:86%;padding:9px 13px;border-radius:14px;font-size:14.5px;"
+      + "line-height:1.62;white-space:pre-wrap;word-break:break-word;"
+      + (我 ? "align-self:flex-end;background:rgba(34,211,238,.14);border:1px solid rgba(34,211,238,.28)"
+           : "align-self:flex-start;background:var(--surf);border:1px solid var(--line)");
+    var who = document.createElement("div");
+    who.style.cssText = "font-size:10.5px;letter-spacing:.6px;opacity:.55;margin-bottom:3px";
+    who.textContent = 角色 + (时间 ? " · " + 时间 : "");
+    var body = document.createElement("div");
+    body.textContent = 文字;
+    d.appendChild(who); d.appendChild(body);
+    return d;
+  }
+
+  /* 增量画：只在尾巴追加新气泡，正在长的那条只改字 ——
+     以前每次整块清空重建 30 个气泡，主线程每秒重排一次就卡。 */
+  var 已画 = [];
+  function 画(列表) {
+    const 滚 = document.getElementById("view") || 流;
+    var 贴底 = 滚.scrollHeight - 滚.scrollTop - 滚.clientHeight < 120;
+    if (!列表.length) {
+      流.innerHTML = '<div style="color:#8b93a3;font-size:13px;text-align:center;padding:18px 0">'
+        + '还没有记录</div>';
+      已画 = [];
+      return;
+    }
+    if (!已画.length) 流.innerHTML = "";
+    var 同 = 0;
+    while (同 < 已画.length && 同 < 列表.length
+           && 已画[同].键 === (列表[同].角色 + "|" + 列表[同].时间)) 同++;
+    for (var i = 已画.length - 1; i >= 同; i--) 已画[i].额.remove();
+    已画.length = 同;
+    for (var k = 0; k < 同; k++) {
+      if (已画[k].字 !== 列表[k].文字) {
+        已画[k].身.textContent = 列表[k].文字;
+        已画[k].字 = 列表[k].文字;
+      }
+    }
+    for (var j = 同; j < 列表.length; j++) {
+      var m = 列表[j], d = 气泡(m.角色, m.文字, m.时间);
+      流.appendChild(d);
+      已画.push({键: m.角色 + "|" + m.时间, 额: d, 身: d.lastChild, 字: m.文字});
+    }
+    if (贴底) 滚.scrollTop = 滚.scrollHeight;
+  }
+
+  /* 转圈：秒数在本地数，不靠服务端 —— 服务端只推「变没变」，
+     把秒放进去会每秒重发整段对话（18KB）。 */
+  var 忙起 = 0, 忙表 = null, 忙在干 = "思考中";
+  function 秒表() {
+    if (!忙起) return;
+    var n = Math.floor((Date.now() - 忙起) / 1000);
+    忙说.textContent = 忙在干 + (n > 1 ? "（" + n + " 秒）" : "");
+  }
+  function 设忙(忙态) {
+    忙态 = 忙态 || {};
+    if (忙态.忙) {
+      忙.style.display = "flex";
+      var 新干 = 忙态.干的 || "思考中";
+      if (新干 !== 忙在干) { 忙在干 = 新干; 忙起 = Date.now(); }  /* 换动作了，秒数重新数 */
+      if (!忙表) 忙表 = setInterval(秒表, 1000);
+      秒表();
+    } else {
+      忙.style.display = "none";
+      忙起 = 0;
+      if (忙表) { clearInterval(忙表); 忙表 = null; }
+    }
+  }
+
+  /* 心跳：只有「忙不忙 + 在跑什么」，几百字节，每秒一条，专门喂转圈 */
+  function 心率(d) {
+    if (!d || d.错误) return;
+    if (typeof d.终端在线 === "boolean") {
+      在线.textContent = d.终端在线 ? "● 终端在线" : "○ 终端没开";
+      在线.style.color = d.终端在线 ? "#22d3ee" : "#ffb86b";
+    }
+    设忙(d.忙);
+  }
+
+  /* 收到一份状态就画。真数据走 SSE（服务端只推变化），
+     这里不再自己定时问 —— 问一次是 HTTP 一个来回，推不用。 */
+  function 收(d) {
+    if (!d || d.错误) {
+      var 错 = (d && d.错误) || "没有数据";
+      在线.textContent = "× " + 错; 在线.style.color = "#ff6b6b"; return;
+    }
+    在线.textContent = d.终端在线 ? "● 终端在线" : "○ 终端没开";
+    在线.style.color = d.终端在线 ? "#22d3ee" : "#ffb86b";
+
+    设忙(d.忙);
+    var 列 = d.消息 || [];
+    var 签名 = (d.总数 || 0) + "|" + (列.length ? 列[列.length - 1].文字.slice(0, 40) : "");
+    if (签名 !== 上次签名) { 上次签名 = 签名; 画(列); }
+  }
+
+  图.addEventListener("change", function () {
+    已选 = Array.prototype.slice.call(图.files || []);
+    附件.textContent = 已选.length
+      ? "已选 " + 已选.length + " 张：" + 已选.map(function (f) { return f.name; }).join("、")
+      : "";
+  });
+
+  function 发送() {
+    if (正在发) return;
+    var 文字 = 框.value.trim();
+    if (!文字 && !已选.length) { 报("空的，写一句或者选张图", true); return; }
+    正在发 = true; 键.textContent = "…"; 键.style.opacity = ".55";
+    报("发出去了，等终端接住…", false);
+    var fd = new FormData();
+    fd.append("文字", 文字);
+    已选.forEach(function (f) { fd.append("图", f, f.name); });
+    fetch("/api/聊天/发", {method: "POST", body: fd})
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        if (d.错误) { 报("没发出去：" + d.错误, true); return; }
+        框.value = ""; 已选 = []; 图.value = ""; 附件.textContent = "";
+        报("已发给终端" + (d.图片 && d.图片.length ? "（含 " + d.图片.length + " 张图）" : "")
+           + (d.错误 ? "，但：" + d.错误 : ""), false);
+        上次签名 = "";
+      })
+      .catch(function (e) { 报("没发出去：" + e.message, true); })
+      .then(function () { 正在发 = false; 键.textContent = "发"; 键.style.opacity = "1"; });
+  }
+
+  键.addEventListener("click", 发送);
+  框.addEventListener("keydown", function (e) {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); 发送(); }
+  });
+
+  /* 先立刻拿一次，页面马上有内容；之后交给 SSE 推。
+     1 秒是服务端的检查节奏 —— 没变化它一个字节都不发，所以不费电。 */
+  api("状态").then(收).catch(function (e) {
+    在线.textContent = "× " + e.message; 在线.style.color = "#ff6b6b";
+  });
+  实时("状态", 收, 1);
+  实时("心跳", 心率, 1);
+  每次可见(function () {
+    api("状态").then(收).catch(function () {});
+    api("心跳").then(心率).catch(function () {});
+  });
+};
+</script>

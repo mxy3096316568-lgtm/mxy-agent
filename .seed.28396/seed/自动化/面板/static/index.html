@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#080b16">
+<meta name="mxy-token" content="__MXY_TOKEN__">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<link rel="manifest" href="/manifest.json">
+<link rel="apple-touch-icon" href="/icon.svg">
+<title>MXY 面板</title>
+<link rel="stylesheet" href="/壳.css">
+</head>
+<body>
+
+<header>
+  <h1 id="ttl">MXY</h1>
+  <span class="ts" id="ts"></span>
+  <button id="终端" class="hbtn" title="回到 Termux">⌨</button>
+  <button id="主题" class="hbtn" title="换主题">◐</button>
+</header>
+
+<div class="navbar">
+  <button id="back">‹ 返回</button>
+  <span id="vtitle"></span>
+</div>
+
+<!-- 每块屏一个 section，切来切去只改 hidden，页面里的状态不再丢 -->
+<section class="屏" id="view" hidden></section>
+<section class="屏" id="屏-更多" hidden>
+  <div class="grid" id="grid"></div>
+</section>
+
+<nav id="tabbar" role="tablist">
+  <button class="tab" role="tab" data-tab="聊天" aria-selected="true"><span class="ti">💬</span><span>聊天</span></button>
+  <button class="tab" role="tab" data-tab="资讯" aria-selected="false"><span class="ti">📰</span><span>资讯</span></button>
+  <button class="tab" role="tab" data-tab="系统" aria-selected="false"><span class="ti">⚙️</span><span>系统</span></button>
+  <button class="tab" role="tab" data-tab="更多" aria-selected="false"><span class="ti">⋯</span><span>更多</span></button>
+</nav>
+
+<script src="/路由.js"></script>
+<script src="/生命周期.js"></script>
+<script src="/壳.js"></script>
+</body>
+</html>

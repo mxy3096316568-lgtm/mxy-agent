@@ -1,0 +1,112 @@
+[
+ {
+  "组": "小而美 · 终端小工具",
+  "名字": "Licoy/huncrow",
+  "链接": "https://github.com/Licoy/huncrow",
+  "星": 286,
+  "语言": "Go",
+  "原述": "A fast, lightweight code editor rendered purely in native Go (no WebView) for macOS, Windows and Linux, with built-in LSP, Git graph, Markdown preview and terminal. | 基于纯 Go 原生渲染、无 WebView 的轻量极速跨平台代码编辑器，内置 LSP、Git 图谱、Markdown 预览与集成终端。",
+  "一句话": "A fast, lightweight code editor rendered purely in native Go",
+  "建库": "2026-11-30",
+  "时间": "2026-12-28 06:20"
+ },
+ {
+  "组": "实用 · 手机上能装",
+  "名字": "shellus/phonelink",
+  "链接": "https://github.com/shellus/phonelink",
+  "星": 826,
+  "语言": "Java",
+  "原述": "把备用安卓机变成主力机里的第二部手机：客户端锁屏来电与网页双向通话、收发短信、远程切换 eSIM。Self-hosted Android calls, SMS & eSIM switching over WebRTC.",
+  "一句话": "把备用安卓机变成主力机里的第二部手机：客户端锁屏来电与网页双向通话、收发短信、远程切换 eSIM。Self-hosted",
+  "建库": "2026-12-18",
+  "时间": "2026-12-28 06:20"
+ },
+ {
+  "组": "实用 · 手机上能装",
+  "名字": "KJGX66F/HomeIPHunter",
+  "链接": "https://github.com/KJGX66F/HomeIPHunter",
+  "星": 176,
+  "语言": "Go",
+  "原述": "家宽猎手 HomeIPHunter：VPN Gate 免费家宽节点一键提取（Windows+安卓，只导出 .ovpn）",
+  "一句话": "家宽猎手 HomeIPHunter：VPN Gate 免费家宽节点一键提取（Windows+安卓，只导出 .ovpn）",
+  "建库": "2026-12-06",
+  "时间": "2026-12-28 06:20"
+ },
+ {
+  "组": "实用 · 手机上能装",
+  "名字": "Quantum-Links/TunShiTianDi.Godot",
+  "链接": "https://github.com/Quantum-Links/TunShiTianDi.Godot",
+  "星": 172,
+  "语言": "GDScript",
+  "原述": "《吞食天地》HD-2D 版 · 林克斯制作的非官方同人作品。使用 Godot 4.8 和 GDScript 开发，支持 Windows 与安卓，包含八章战役、地形计策、阵法、名将装备掉落与通关挑战。",
+  "一句话": "《吞食天地》HD-2D 版 · 林克斯制作的非官方同人作品。使用 Godot 4.8 和 GDScript 开发，支持 ",
+  "建库": "2026-12-13",
+  "时间": "2026-12-28 06:20"
+ },
+ {
+  "组": "实用 · 手机上能装",
+  "名字": "Octobersama/android-jailbreak-skills",
+  "链接": "https://github.com/Octobersama/android-jailbreak-skills",
+  "星": 162,
+  "语言": "Python",
+  "原述": "安卓设备内核漏洞提权技能集",
+  "一句话": "安卓设备内核漏洞提权技能集",
+  "建库": "2026-12-23",
+  "时间": "2026-12-28 06:20"
+ },
+ {
+  "组": "实用 · 手机上能装",
+  "名字": "gityuanbao/liuxiaoyan-action",
+  "链接": "https://github.com/gityuanbao/liuxiaoyan-action",
+  "星": 159,
+  "语言": "",
+  "原述": "刘晓艳行动｜背单词闯关游戏：官方说明、实机截图、视频教程与安卓下载。工程源码不公开。",
+  "一句话": "刘晓艳行动｜背单词闯关游戏：官方说明、实机截图、视频教程与安卓下载。工程源码不公开。",
+  "建库": "2026-12-10",
+  "时间": "2026-12-28 06:20"
+ },
+ {
+  "组": "实用 · 手机上能装",
+  "名字": "Chiyang001/Andows",
+  "链接": "https://github.com/Chiyang001/Andows",
+  "星": 158,
+  "语言": "C#",
+  "原述": "在 Windows 桌面上双击 APK，安装并以独立窗口运行安卓应用。支持任务栏固定、文件共享与静默常驻。",
+  "一句话": "在 Windows 桌面上双击 APK，安装并以独立窗口运行安卓应用。支持任务栏固定、文件共享与静默常驻。",
+  "建库": "2026-12-13",
+  "时间": "2026-12-28 06:20"
+ },
+ {
+  "组": "实用 · 手机上能装",
+  "名字": "iras1/DeltaForceAssistant-Android",
+  "链接": "https://github.com/iras1/DeltaForceAssistant-Android",
+  "星": 116,
+  "语言": "Java",
+  "原述": "特勤处助手 · 三角洲自动化工具｜《三角洲行动》免费开源安卓版自动收菜助手。支持特勤处自动制造、定时上号、收益统计、多渠道消息推送。Android 11+ · Shizuku / Root",
+  "一句话": "特勤处助手 · 三角洲自动化工具｜《三角洲行动》免费开源安卓版自动收菜助手。支持特勤处自动制造、定时上号、收益统计、多渠",
+  "建库": "2026-12-15",
+  "时间": "2026-12-28 06:20"
+ },
+ {
+  "组": "实用 · 手机上能装",
+  "名字": "mixsad/AirBridge",
+  "链接": "https://github.com/mixsad/AirBridge",
+  "星": 106,
+  "语言": "Kotlin",
+  "原述": "备用机的一站式解决方案，把安卓备用机的短信、验证码、App 通知和未接来电实时转发到 iPhone、另一台安卓或电脑端（macOS / Windows）。最低支持 Android 5.0；支持 AES-256-GCM 加密推送；扫码配对、双通道转发、局域网传文件与应用内更新，无需 Root。",
+  "一句话": "备用机的一站式解决方案，把安卓备用机的短信、验证码、App 通知和未接来电实时转发到 iPhone、另一台安卓或电脑端（",
+  "建库": "2026-12-12",
+  "时间": "2026-12-28 06:20"
+ },
+ {
+  "组": "实用 · 自己搭",
+  "名字": "imetn/homelab-os",
+  "链接": "https://github.com/imetn/homelab-os",
+  "星": 998,
+  "语言": "Go",
+  "原述": "OpenWrt 家用网关控制台 / A self-hosted console for OpenWrt home gateways",
+  "一句话": "OpenWrt 家用网关控制台 / A self-hosted console for OpenWrt home gat",
+  "建库": "2026-12-23",
+  "时间": "2026-12-28 06:21"
+ }
+]

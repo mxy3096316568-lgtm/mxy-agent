@@ -1,0 +1,13 @@
+# 常用脚本清单 —— 面板「Python 脚本」页里「跑一次」按钮的全部来源。
+# 一行一条，用 TAB 分隔：名字 <TAB> 命令 <TAB> 说明
+# 只认这里面登记的名字，面板不接受前端传来的任意命令。
+上传工作区到 OSS	bash 自动化/阿里云OSS/上传工作区.sh	把整个工作区打包传 OSS（换手机靠它搬回来）
+OSS 立刻备份	bash 自动化/阿里云OSS/自动备份.sh --force	不等 6 小时，马上备份一次（部署包 + 工作区）
+推 GitHub	bash 自动化/github/工作区备份.sh --force	覆盖推私有库 mxy-workspace
+每日备份	bash 自动化/部署/每日备份.sh --force	本地备份到 04-成品/备份，只留最近 3 天
+发天气通知	python3 自动化/天气播报/每日天气.py --now	立刻发一条桐庐天气通知
+记今天用量	python3 自动化/用量日志/记账.py --today	重算今天的积分
+立即出早报	python3 自动化/AI早报/ai早报.py --slot morning	马上生成一份（当早报时段）
+补抓早报正文	python3 自动化/AI早报/备正文.py	给今天早报里的外文链接抓正文 + 译中文
+重启面板	bash 自动化/面板/启动.sh stop && sleep 1 && bash 自动化/面板/启动.sh	改了 panel.py 才需要（改 meta/api 用不用）
+切换 B站下载网页	bash 自动化/bili下载/服务.sh toggle	B站下载小网页：开着就关，关着就开（面板「网页服务」卡片也是调它）

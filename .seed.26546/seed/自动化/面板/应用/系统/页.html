@@ -1,0 +1,277 @@
+<style>
+.seg{position:relative;display:flex;gap:4px;padding:4px;margin:0 0 12px;
+  border-radius:14px;background:var(--card);border:1px solid var(--line);
+  animation:卡入 .4s var(--ease) backwards}
+.seg button{position:relative;z-index:1;flex:1;border:0;background:none;color:var(--dim);
+  font-size:13.5px;padding:8px 0;border-radius:10px;cursor:pointer;
+  transition:color .22s var(--ease)}
+.seg button[aria-selected="true"]{color:#06131a;font-weight:600}
+.seg .pill{position:absolute;top:4px;bottom:4px;left:4px;width:calc(50% - 4px);
+  border-radius:10px;background:linear-gradient(120deg,var(--accent),var(--accent2));
+  box-shadow:0 0 18px var(--accent-glow);transition:transform .3s var(--ease)}
+.seg[data-p="设备"] .pill{transform:translateX(100%)}
+.格{animation:页入 .3s var(--ease)}
+</style>
+<div class="seg" id="seg" data-p="用量" role="tablist">
+  <span class="pill"></span>
+  <button data-p="用量" aria-selected="true">用量</button>
+  <button data-p="设备" aria-selected="false">设备</button>
+</div>
+
+<div class="格" id="格-用量">
+<div class="card">
+  <h2>今天</h2>
+  <div class="big" id="t-元">—</div>
+  <div class="bar" id="t-bar"><i style="width:0"></i></div>
+  <div class="cap">
+    <span id="t-已用">—</span>
+    <span id="t-剩余">—</span>
+  </div>
+  <div class="row">
+    <div>已用积分<b id="q-已用积分">—</b></div>
+    <div>剩余积分<b id="q-剩余积分">—</b></div>
+    <div>日均<b id="q-日均">—</b></div>
+    <div>剩余天数<b id="q-天数">—</b></div>
+  </div>
+  <div class="row">
+    <div>请求<b id="t-请求">—</b></div>
+    <div>Token<b id="t-token">—</b></div>
+    <div>闲时<b id="t-闲时">—</b></div>
+    <div>昨天<b id="t-昨天">—</b></div>
+  </div>
+</div>
+<div class="card">
+  <h2>近 7 天（积分）</h2>
+  <div id="chart"></div>
+</div>
+
+<div class="card">
+  <h2>本月</h2>
+  <div class="big" id="m-元">—</div>
+  <div class="row">
+    <div>请求<b id="m-请求">—</b></div>
+    <div>积分<b id="m-积分">—</b></div>
+    <div>Token<b id="m-token">—</b></div>
+  </div>
+</div>
+
+<div class="cap" style="justify-content:center;margin-top:4px">
+  <span id="stamp"></span>
+</div>
+</div>
+
+<div class="格" id="格-设备" hidden>
+<div class="card">
+  <h2>电量</h2>
+  <div class="kv" id="k-电池"><b>—</b><span>读取中</span></div>
+</div>
+
+<div class="card">
+  <h2>内存</h2>
+  <div class="kv" id="k-内存"><b>—</b><span>读取中</span></div>
+</div>
+
+<div class="card">
+  <h2>储存</h2>
+  <div class="kv" id="k-磁盘"><b>—</b><span>读取中</span></div>
+</div>
+
+<div class="card">
+  <h2>运行时间</h2>
+  <div class="kv" id="k-运行"><b>—</b><span>读取中</span></div>
+</div>
+
+<div class="cap" style="justify-content:center;margin-top:10px">
+  <span id="s时间"></span>
+</div>
+</div>
+
+<script>
+/* 挂载一次：壳进页时调 挂载(根, 工具)，离开自动清计时器和 SSE */
+window.挂载 = function (根, 工具) {
+  const 每 = 工具.每, 每次可见 = 工具.每次可见, 实时 = 工具.实时, api = 工具.api;
+  const $id = 工具.$id;
+/* ---------- 顶部两个小页签 ----------
+   页签写进地址：/系统/设备。切底栏再切回来，hash 还在就还停在「设备」。 */
+const seg = $id("seg");
+function 切页签(p) {
+  p = (p === "设备") ? "设备" : "用量";
+  seg.dataset.p = p;
+  seg.querySelectorAll("button[data-p]").forEach(x => {
+    x.setAttribute("aria-selected", x.dataset.p === p ? "true" : "false");
+  });
+  $id("格-用量").hidden = p !== "用量";
+  $id("格-设备").hidden = p !== "设备";
+  const g = $id(p === "用量" ? "格-用量" : "格-设备");
+  重播(g, "页入", ".3s");
+}
+seg.querySelectorAll("button[data-p]").forEach(b => {
+  b.onclick = () => {
+    if (seg.dataset.p === b.dataset.p) return;
+    工具.去子(b.dataset.p);
+  };
+});
+/* 壳在 hash 子段变了时叫它 */
+window.子路由 = function (子) { 切页签(子 || "用量"); };
+切页签(工具.子 || "用量");
+
+/* ---------- 用量 ---------- */
+
+function fmt(n){
+  if(n >= 1e8) return (n/1e8).toFixed(2) + "亿";
+  if(n >= 1e4) return (n/1e4).toFixed(1) + "万";
+  return String(n);
+}
+
+function bars(list){
+  const W = 620, H = 118, pad = 26, gap = 6;
+  const max = Math.max(1, ...list.map(d => d.积分));
+  const bw = (W - pad*2 - gap*(list.length-1)) / list.length;
+  let s = `<svg class="chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">`
+        + `<defs><linearGradient id="柱" x1="0" y1="1" x2="0" y2="0">`
+        + `<stop offset="0" style="stop-color:var(--accent)"/>`
+        + `<stop offset="1" style="stop-color:var(--accent2)"/>`
+        + `</linearGradient></defs>`;
+  list.forEach((d, i) => {
+    const h = Math.max(2, (d.积分 / max) * (H - 42));
+    const x = pad + i*(bw+gap), y = H - 22 - h;
+    const isToday = i === list.length - 1;
+    s += `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}"
+           rx="3" style="fill:${isToday ? 'url(#柱)' : 'var(--track)'}"/>`;
+    if(d.积分 > 0)
+      s += `<text x="${(x+bw/2).toFixed(1)}" y="${(y-4).toFixed(1)}" text-anchor="middle"
+             font-size="9" style="fill:var(--dim)">${Math.round(d.积分)}</text>`;
+    s += `<text x="${(x+bw/2).toFixed(1)}" y="${H-6}" text-anchor="middle"
+           font-size="9" style="fill:var(--dim)">${d.短}</text>`;
+  });
+  return s + "</svg>";
+}
+
+function 画套餐(q, t){
+  const bar = $id("t-bar");
+  if(!q){
+    bar.style.display = "none";
+    $id("t-已用").textContent = "今日消耗";
+    $id("t-剩余").textContent = Math.round(t.积分) + " 积分";
+    ["q-已用积分","q-剩余积分","q-日均","q-天数"].forEach(id => {
+      const e = $id(id);
+      if(e) e.parentElement.style.display = "none";
+    });
+    return;
+  }
+  const 类 = q.已用占比 >= 90 ? "bar over" : (q.已用占比 >= 70 ? "bar warn" : "bar");
+  bar.className = 类;
+  bar.style.display = "";
+  bar.firstElementChild.style.width = Math.min(q.已用占比, 100) + "%";
+  $id("t-已用").textContent =
+    "已用 " + q.已用占比.toFixed(1) + "%";
+  $id("t-剩余").textContent =
+    "还有 " + q.剩余占比.toFixed(1) + "%";
+  $id("q-已用积分").textContent = Math.round(q.已用);
+  $id("q-剩余积分").textContent = Math.round(q.剩余);
+  $id("q-日均").textContent = Math.round(q.日均);
+  $id("q-天数").textContent = q.剩余天 + " 天";
+}
+
+function 画(d){
+  const t = d.今天, m = d.本月;
+  画套餐(d.套餐, t);
+
+  $id("t-元").innerHTML =
+    t.积分.toFixed(0) + "<small>积分 · " + t.元.toFixed(2) + " 元</small>";
+  $id("t-请求").textContent = fmt(t.请求);
+  $id("t-token").textContent = fmt(t.token);
+  $id("t-闲时").textContent = fmt(t.闲时);
+  $id("t-昨天").textContent = Math.round(d.昨天.积分) + " 积分";
+
+  $id("chart").innerHTML = bars(d.近7天);
+
+  $id("m-元").innerHTML =
+    m.积分.toFixed(0) + "<small>积分 · " + m.元.toFixed(2) + " 元</small>";
+  $id("m-请求").textContent = fmt(m.请求);
+  $id("m-积分").textContent = Math.round(m.积分);
+  $id("m-token").textContent = fmt(m.token);
+
+  $id("stamp").textContent = "更新于 " + d.生成时间;
+}
+
+
+/* ---------- 设备 ---------- */
+
+/* 只改变的那几行。整块重写会让文字闪，看着像「一直在读」。
+   值真变了，那一格亮一下 —— 比整页闪好得多。 */
+function 填(el, obj, 静){
+  const box = $id(el);
+  let h = "";
+  for(const [k, v] of Object.entries(obj)){
+    h += "<b>" + k + "</b><span>" + v + "</span>";
+  }
+  if(box.innerHTML !== h){
+    box.innerHTML = h;
+    if(静) return;              /* 每秒在跳的数字不闪，闪了像在报警 */
+    box.classList.remove("刚更新");
+    void box.offsetWidth;
+    box.classList.add("刚更新");
+  }
+}
+
+const 两 = n => String(n).padStart(2, "0");
+
+/* 秒数自己走：拿服务端给的「开机秒」+「时间戳」当基准，
+   之后本地每秒加一次。服务端不用秒秒推（它也不会推）。 */
+let 开秒 = null, 收时 = 0, 时钟差 = 0;
+
+function 时长(秒){
+  if(!(秒 >= 0)) return "未知";
+  秒 = Math.floor(秒);
+  const d = Math.floor(秒 / 86400), h = Math.floor(秒 % 86400 / 3600);
+  const m = Math.floor(秒 % 3600 / 60), s = 秒 % 60;
+  return (d ? d + " 天 " : "") + (d || h ? h + " 小时 " : "")
+       + m + " 分 " + 两(s) + " 秒";
+}
+
+function 走表(){
+  const now = Date.now();
+  if(开秒 != null) 填("k-运行", {"已开机": 时长(开秒 + (now - 收时) / 1000)}, true);
+  const t = $id("s时间");
+  const s = "现在 " + new Date(now + 时钟差).toTimeString().slice(0, 8);
+  if(t.textContent !== s) t.textContent = s;
+}
+
+function 渲染(d){
+  if(d.电量) 填("k-电池", d.电量);   /* 没给就保留上一格，别清成空白 */
+  填("k-磁盘", {"可用": (d.储存 || {}).可用, "总共": (d.储存 || {}).总});
+  填("k-内存", {"可用": (d.内存 || {}).可用, "总共": (d.内存 || {}).总});
+  if(typeof d.运行秒 === "number"){
+    开秒 = d.运行秒; 收时 = Date.now();
+    if(d.时间戳) 时钟差 = d.时间戳 * 1000 - 收时;
+  }
+  走表();
+}
+
+/* ---------- 起 ---------- */
+api("用量").then(画).catch(function (e) {
+  $id("chart").innerHTML =
+    '<span class="err">出错了：' + esc(e.message) + '</span>';
+});
+api("状态").then(渲染).catch(function () {});
+实时("用量", 画, 1);
+实时("状态", 渲染, 1);
+每次可见(function () {
+  api("用量").then(画).catch(function () {});
+  api("状态").then(渲染).catch(function () {});
+});
+/* 秒数本地每秒走一格（只在设备页且在屏幕上时）。每() 由壳管，
+   离开页面自动清，后台也不跑。 */
+每(1000, function () {
+  const 格 = $id("格-设备");
+  if(!格 || 格.hidden) return;
+  走表();
+});
+/* 兜底轮询：SSE 万一被系统掐了/断了，5 秒也能拉到一次，不至于页面一直空着 */
+每(5000, function () {
+  api("用量").then(画).catch(function () {});
+  api("状态").then(渲染).catch(function () {});
+});
+};
+</script>

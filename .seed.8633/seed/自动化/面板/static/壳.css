@@ -1,0 +1,268 @@
+:root{
+  --bg:#080b16;
+  --card:rgba(255,255,255,.055);
+  --surf:rgba(255,255,255,.06);
+  --surf-hi:rgba(255,255,255,.12);
+  --track:rgba(255,255,255,.08);
+  --line:rgba(255,255,255,.09);
+  --line-hi:rgba(255,255,255,.19);
+  --fg:#e9ecf2; --dim:#8b93a3;
+  --accent:#22d3ee; --accent2:#e879f9;
+  --warn:#ffb86b; --danger:#ff6b6b;
+  --r:18px;
+  --ease:cubic-bezier(.22,.61,.36,1);
+  --glow1:rgba(56,189,248,.34); --glow2:rgba(236,72,153,.30);
+  --glow3:rgba(139,92,246,.30);
+  --bg1:#080b16; --bg2:#0d1226; --bg3:#060811;
+  --shadow:0 10px 30px rgba(0,0,0,.40);
+  --icon-sh:0 6px 18px -7px;
+  --accent-glow:rgba(34,211,238,.55);
+}
+/* 亮色主题：鲜、干净、不闷 */
+body[data-theme="亮"]{
+  --bg:#f5f7fc;
+  --card:rgba(255,255,255,.85);
+  --surf:rgba(255,255,255,.72);
+  --surf-hi:rgba(255,255,255,.95);
+  --track:rgba(17,24,39,.09);
+  --line:rgba(17,24,39,.07);
+  --line-hi:rgba(17,24,39,.15);
+  --fg:#111625; --dim:#6a7287;
+  --accent:#0a84ff; --accent2:#af52de;
+  --glow1:rgba(10,132,255,.22); --glow2:rgba(175,82,222,.18);
+  --glow3:rgba(90,200,250,.16);
+  --bg1:#f8fafd; --bg2:#eef2fb; --bg3:#f4f6fc;
+  --shadow:0 10px 28px rgba(30,45,90,.10);
+  --icon-sh:0 8px 20px -8px;
+  --accent-glow:rgba(10,132,255,.45);
+}
+/* 亮底上浅色小字看不清，压深一点 */
+body[data-theme="亮"] .app{
+  background:linear-gradient(157deg, hsl(var(--hue,196) 100% 58% / .09), transparent 54%), var(--card);
+}
+body[data-theme="亮"] .app .sum{color:hsl(var(--hue,196) 78% 40%)}
+body[data-theme="亮"] .app .ico{filter:drop-shadow(0 5px 14px hsl(var(--hue,196) 90% 55% / .40))}
+body[data-theme="亮"] .card{
+  background:linear-gradient(160deg, hsl(210 100% 58% / .06), transparent 56%), var(--card);
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0}
+body{
+  background:var(--bg); color:var(--fg);
+  font:15px/1.55 -apple-system,"Noto Sans SC",system-ui,sans-serif;
+  padding:var(--sat, 0px) 14px var(--sab, 0px);
+  max-width:680px; margin:0 auto;
+  height:100vh; height:100dvh; overflow:hidden;
+  display:flex; flex-direction:column;
+  -webkit-font-smoothing:antialiased;
+}
+/* 中间唯一滚动区：header 和底栏不动，只有当前那块 .屏 在滚（别的屏 hidden 掉） */
+[hidden]{display:none!important}
+.屏{flex:1 1 auto; min-height:0; overflow-y:auto; overflow-x:hidden;
+  -webkit-overflow-scrolling:touch; overscroll-behavior:contain;}
+/* 背景光晕。fixed 伪层，滚动不重绘，手机上更省电。 */
+body::before{
+  content:""; position:fixed; inset:0; z-index:-1; pointer-events:none;
+  background:
+    radial-gradient(620px 420px at 8% -10%, var(--glow1), transparent 62%),
+    radial-gradient(700px 520px at 94% 0%, var(--glow2), transparent 60%),
+    radial-gradient(900px 700px at 50% 108%, var(--glow3), transparent 66%),
+    linear-gradient(180deg, var(--bg1) 0%, var(--bg2) 58%, var(--bg3) 100%);
+  transition:opacity .3s;
+}
+header{flex:0 0 auto;display:flex;align-items:baseline;gap:10px;padding:22px 2px 16px}
+header h1{
+  font-size:17px;margin:0;letter-spacing:1.2px;font-weight:700;
+  background:linear-gradient(96deg,var(--accent) 0%,var(--fg) 45%,var(--accent2) 100%);
+  -webkit-background-clip:text;background-clip:text;color:transparent;
+}
+header .ts{font-size:12px;color:var(--dim);margin-left:auto}
+/* 头部小按钮（回终端 / 换主题） */
+header .hbtn{
+  margin-left:10px;background:var(--card);border:1px solid var(--line);
+  color:var(--dim);font:inherit;font-size:11px;line-height:1;
+  padding:6px 9px;border-radius:99px;cursor:pointer;
+  transition:transform .16s var(--ease),color .2s,border-color .2s;
+}
+header .hbtn:active{transform:scale(.92)}
+header .hbtn:hover{color:var(--fg);border-color:var(--line-hi)}
+#主题{margin-left:8px}
+
+/* --- 主页卡片 --- */
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.app{
+  position:relative;overflow:hidden;
+  display:flex;flex-direction:column;gap:2px;align-items:flex-start;
+  background:
+    linear-gradient(157deg, hsl(var(--hue,196) 100% 62% / .14), transparent 54%),
+    var(--card);
+  border:1px solid var(--line);border-radius:var(--r);
+  padding:15px;color:var(--fg);font-family:inherit;text-align:left;
+  cursor:pointer;box-shadow:var(--shadow);
+  backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+  transition:transform .18s var(--ease),background .2s,border-color .2s,box-shadow .2s;
+  animation:卡入 .42s var(--ease) backwards;
+}
+/* 卡片顶部一道极细高光，就是「质感」的来源 */
+.app::after{
+  content:"";position:absolute;left:14px;right:14px;top:0;height:1px;
+  background:linear-gradient(90deg,transparent,var(--line-hi) 42%,transparent);
+}
+/* 卡片右上角一枚彩色光斑，每张颜色不同 —— 靠 --hue 调 */
+.app::before{
+  content:"";position:absolute;right:-32px;top:-34px;
+  width:104px;height:104px;border-radius:50%;
+  background:radial-gradient(circle,hsl(var(--hue,196) 100% 62% / .30),transparent 68%);
+  pointer-events:none;
+}
+.app:active{transform:scale(.968);filter:brightness(1.22);border-color:var(--line-hi)}
+.app .ico{
+  font-size:23px;line-height:1.25;
+  filter:drop-shadow(0 5px 16px hsl(var(--hue,196) 100% 62% / .45));
+}
+.app .nm{font-size:15px;font-weight:600;margin-top:3px}
+.app .ds{font-size:12px;color:var(--dim)}
+.app .sum{
+  font-size:12px;margin-top:5px;font-weight:500;
+  color:hsl(var(--hue,196) 92% 66%);
+  font-variant-numeric:tabular-nums;
+}
+.app .bad{font-size:11px;color:var(--danger)}
+.empty{grid-column:1/-1;text-align:center;color:var(--dim);padding:50px 0;line-height:2}
+
+/* 卡片依次浮上来，不要一起蹦 */
+@keyframes 卡入{
+  from{opacity:0;transform:translateY(10px) scale(.985)}
+  to{opacity:1;transform:none}
+}
+
+/* --- 底栏：App 式四格导航 --- */
+#tabbar{
+  flex:0 0 auto;z-index:20;
+  display:flex;align-items:stretch;
+  margin:0 -14px;
+  padding:6px max(14px, env(safe-area-inset-left)) 6px;
+  background:rgba(10,13,24,.72);
+  border-top:1px solid var(--line);
+  backdrop-filter:blur(20px) saturate(140%);-webkit-backdrop-filter:blur(20px) saturate(140%);
+  box-shadow:0 -8px 26px rgba(0,0,0,.35);
+}
+body[data-theme="亮"] #tabbar{
+  background:rgba(255,255,255,.78);box-shadow:0 -8px 24px rgba(30,45,90,.10);
+}
+.tab{
+  position:relative;flex:1;display:flex;flex-direction:column;
+  align-items:center;justify-content:center;gap:3px;
+  background:none;border:0;padding:7px 0 5px;cursor:pointer;
+  color:var(--dim);font:inherit;font-size:10.5px;letter-spacing:.4px;
+  transition:color .22s var(--ease),transform .16s var(--ease);
+  -webkit-tap-highlight-color:transparent;
+}
+.tab .ti{font-size:19px;line-height:1;display:block;
+  transition:transform .28s var(--ease),filter .28s var(--ease);}
+.tab:active{transform:scale(.93)}
+.tab[aria-selected="true"]{color:var(--accent);font-weight:600}
+.tab[aria-selected="true"] .ti{
+  transform:translateY(-2px) scale(1.1);
+  filter:drop-shadow(0 0 10px var(--accent-glow));
+}
+/* 选中格顶部那一小截发光条 */
+.tab::before{
+  content:"";position:absolute;top:0;left:50%;translate:-50% 0;
+  width:0;height:2px;border-radius:2px;
+  background:linear-gradient(90deg,var(--accent),var(--accent2));
+  box-shadow:0 0 10px var(--accent-glow);
+  transition:width .3s var(--ease);
+}
+.tab[aria-selected="true"]::before{width:26px}
+
+/* --- 内页 --- */
+.navbar{display:flex;align-items:center;gap:12px;padding:16px 0 12px}
+.navbar button{
+  background:var(--surf);border:1px solid var(--line);
+  color:var(--accent);font:inherit;font-size:14px;
+  padding:7px 13px 7px 10px;border-radius:99px;cursor:pointer;
+  transition:transform .16s var(--ease),background .2s;
+}
+.navbar button:active{transform:scale(.94);background:var(--surf-hi)}
+.navbar span{font-size:13px;color:var(--dim)}
+
+/* 进内页：整体淡入上浮；回主页也一样，方向反过来 */
+.屏{animation:页入 .3s var(--ease)}
+@keyframes 页入{
+  from{opacity:0;transform:translateY(12px)}
+  to{opacity:1;transform:none}
+}
+
+/* --- 通用组件（应用页面直接用）--- */
+.card{
+  background:
+    linear-gradient(160deg, hsl(210 100% 62% / .07), transparent 56%),
+    var(--card);
+  border:1px solid var(--line);border-radius:var(--r);
+  padding:16px;margin-bottom:12px;
+  backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+  position:relative;overflow:hidden;
+  animation:卡入 .45s var(--ease) backwards;
+}
+.card::after{
+  content:"";position:absolute;left:16px;right:16px;top:0;height:1px;
+  background:linear-gradient(90deg,transparent,var(--line-hi) 45%,transparent);
+}
+/* 卡片一张接一张浮上来 */
+.card:nth-child(1){animation-delay:0ms}
+.card:nth-child(2){animation-delay:60ms}
+.card:nth-child(3){animation-delay:120ms}
+.card:nth-child(4){animation-delay:180ms}
+.card:nth-child(5){animation-delay:240ms}
+.card:nth-child(n+6){animation-delay:300ms}
+.card h2{
+  font-size:11.5px;margin:0 0 13px;color:var(--dim);font-weight:500;
+  letter-spacing:1.1px;text-transform:uppercase;
+}
+.big{font-size:31px;font-weight:600;letter-spacing:-.8px;line-height:1.2;
+  font-variant-numeric:tabular-nums;
+  background:linear-gradient(120deg,var(--fg) 20%,var(--accent) 100%);
+  -webkit-background-clip:text;background-clip:text;color:transparent;
+}
+.big small{
+  font-size:12px;font-weight:400;margin-left:6px;
+  -webkit-text-fill-color:var(--dim);color:var(--dim);
+}
+.bar{height:6px;background:var(--track);border-radius:99px;overflow:hidden;margin:10px 0 5px}
+.bar i{
+  display:block;height:100%;border-radius:99px;
+  background:linear-gradient(90deg,var(--accent),var(--accent2));
+  transition:width .55s var(--ease);
+}
+.bar.warn i{background:var(--warn)}
+.bar.over i{background:var(--danger)}
+.cap{display:flex;justify-content:space-between;font-size:11px;color:var(--dim)}
+.row{display:flex;gap:8px;margin-top:14px}
+.row>div{flex:1;font-size:11px;color:var(--dim)}
+.row b{display:block;font-size:14px;color:var(--fg);font-weight:500;margin-top:2px}
+.chart{width:100%;height:auto;display:block}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:10px 16px;font-size:14px;align-items:baseline}
+.kv b{color:var(--dim);font-weight:400;font-size:13px}
+.kv span{text-align:right}
+button.act{
+  width:100%;background:var(--surf);color:var(--fg);
+  border:1px solid var(--line);
+  border-radius:13px;padding:13px;font:inherit;font-size:14px;cursor:pointer;
+  margin-top:8px;transition:transform .16s var(--ease),background .2s;
+}
+button.act:active{transform:scale(.975);background:var(--surf-hi)}
+.err{color:var(--danger);font-size:13px}
+.mono{font-family:ui-monospace,monospace;font-size:12px}
+
+/* 数字变化时轻轻亮一下，让人注意到「刚更新了」 */
+@keyframes 亮{
+  0%{color:var(--accent);text-shadow:0 0 14px var(--accent-glow)}
+  100%{color:inherit;text-shadow:none}
+}
+.刚更新{animation:亮 .75s var(--ease)}
+
+/* 系统设置里开了「减少动态效果」就别演了，很多手机默认开着 */
+@media (prefers-reduced-motion:reduce){
+  *{animation-duration:.01ms!important;transition-duration:.01ms!important}
+}

@@ -1,0 +1,58 @@
+<div id="讯入"></div>
+
+<style>
+.讯卡 { position: relative; display: flex; align-items: center; gap: 14px;
+  background: var(--surf); border: 1px solid var(--line); border-radius: 18px;
+  padding: 18px 16px; margin-bottom: 12px; cursor: pointer; overflow: hidden; }
+.讯卡:active { background: var(--surf-hi); transform: scale(.985); }
+.讯卡 .ic { font-size: 26px; flex: 0 0 auto; }
+.讯卡 .txt { flex: 1; min-width: 0; }
+.讯卡 .nm { font-size: 16px; font-weight: 600; }
+.讯卡 .ds { font-size: 12px; color: var(--dim); margin-top: 4px; }
+.讯卡 .sm { font-size: 12px; color: var(--accent); margin-top: 5px; }
+.讯卡 .go { font-size: 15px; color: var(--dim); flex: 0 0 auto; }
+.讯注 { font-size: 12px; color: var(--dim); text-align: center; padding: 10px 0 4px; }
+</style>
+
+<script>
+/* 挂载一次画一次：壳在每次路由进来时调 挂载(根, 工具)，离开自动清计时器/推送 */
+window.挂载 = function (根, 工具) {
+  const 每 = 工具.每, 每次可见 = 工具.每次可见, api = 工具.api;
+  const 框 = 根.querySelector("#讯入");
+  const 入口 = [
+    { id: "早报", ic: "📰", nm: "AI 新闻", ds: "每天 7:30 / 20:30 出两份，国内 + 国外", 有摘要: true },
+    { id: "好玩", ic: "🔧", nm: "GitHub 好玩的", ds: "每天 21:00 挑一批最近冒头的小项目", 有摘要: true }
+  ];
+
+  function 画(摘) {
+    let h = "";
+    入口.forEach(x => {
+      const sm = x.有摘要 && 摘 && 摘[x.id] ? '<div class="sm">' + esc(摘[x.id]) + '</div>' : "";
+      h += '<div class="讯卡" data-a="' + esc(x.id) + '">' +
+           '<span class="ic">' + x.ic + '</span>' +
+           '<span class="txt"><div class="nm">' + esc(x.nm) + '</div>' +
+           '<div class="ds">' + esc(x.ds) + '</div>' + sm + '</span>' +
+           '<span class="go">›</span></div>';
+    });
+    h += '<div class="讯注">更多资讯源陆续加进来</div>';
+    框.innerHTML = h;
+    框.querySelectorAll(".讯卡").forEach(el => {
+      el.onclick = () => { location.hash = "#/" + encodeURIComponent(el.dataset.a); };
+    });
+  }
+
+  let 签 = "";
+  function 刷() {
+    api("摘要").then(d => {
+      const s = JSON.stringify(d);
+      if (s === 签) return;
+      签 = s;
+      画(d);
+    }).catch(() => { if (!签) 画(null); });
+  }
+  画(null);
+  刷();
+  每次可见(刷);
+  每(30000, 刷);
+};
+</script>

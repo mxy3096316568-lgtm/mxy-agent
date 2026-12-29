@@ -1,0 +1,90 @@
+[
+ {
+  "组": "实用 · 手机上能装",
+  "名字": "bufanche/xiaobaogao",
+  "链接": "https://github.com/bufanche/xiaobaogao",
+  "星": 110,
+  "语言": "Kotlin",
+  "原述": "小报告：免 root 看安卓预装组件上报了什么，一个开关拦住",
+  "一句话": "免 root 查看安卓预装组件上报内容，一个开关拦截",
+  "建库": "2026-12-22",
+  "时间": "2026-12-29 06:20"
+ },
+ {
+  "组": "实用 · 手机上能装",
+  "名字": "wangpengfusu/haohaochifan",
+  "链接": "https://github.com/wangpengfusu/haohaochifan",
+  "星": 105,
+  "语言": "Kotlin",
+  "原述": "好好吃饭｜本地优先的饮食与健身应用。和 Luli 拍照记餐、制定每周计划，确认后更新饮食目标和训练日历。按场景引用本地记忆，安卓支持导入 Apple Watch 活动数据。",
+  "一句话": "本地优先的饮食健身应用，拍照记餐、定周计划并更新训练日历",
+  "建库": "2026-12-06",
+  "时间": "2026-12-29 06:20"
+ },
+ {
+  "组": "实用 · 手机上能装",
+  "名字": "huanxin886/PetitMeow",
+  "链接": "https://github.com/huanxin886/PetitMeow",
+  "星": 104,
+  "语言": "C++",
+  "原述": "《星布谷地》(Petit Planet) 安卓端开源自动化助手 | 基于MaaPetit | MaaFramework 与 MaaFwApp 二开 (AGPL-3.0-only)",
+  "一句话": "《星布谷地》安卓端开源自动化助手",
+  "建库": "2026-12-06",
+  "时间": "2026-12-29 06:20"
+ },
+ {
+  "组": "实用 · 手机上能装",
+  "名字": "Moriafly/UniversePlayer",
+  "链接": "https://github.com/Moriafly/UniversePlayer",
+  "星": 104,
+  "语言": "Kotlin",
+  "原述": "夯到爆 GitHub 又出神器！宇宙播放器，Rust + Kotlin 原生安卓仿 Apple Music 的 HiFi 播放器！吊打一切播放器，什么椒盐之徒简直笑掉大牙！关注 TG：https://t.me/rustuniverseplayer",
+  "一句话": "用 Rust 和 Kotlin 写的安卓 HiFi 播放器，界面仿 Apple Music",
+  "建库": "2026-12-10",
+  "时间": "2026-12-29 06:20"
+ },
+ {
+  "组": "实用 · 手机上能装",
+  "名字": "catmint163/MyDouyin-Android-Tablet",
+  "链接": "https://github.com/catmint163/MyDouyin-Android-Tablet",
+  "星": 103,
+  "语言": "Kotlin",
+  "原述": "MyDouyin 安卓平板版 · 七源播放与搜索 · 液态玻璃界面 · B 站横屏分栏 · ARM64 APK",
+  "一句话": "安卓平板版抖音，支持七源播放搜索和 B 站横屏分栏",
+  "建库": "2026-12-05",
+  "时间": "2026-12-29 06:20"
+ },
+ {
+  "组": "实用 · 手机上能装",
+  "名字": "X-Zero-L/AzurPromiliaCopilot",
+  "链接": "https://github.com/X-Zero-L/AzurPromiliaCopilot",
+  "星": 97,
+  "语言": "Python",
+  "原述": "《蓝色星原：旅谣》自动化脚本 / 开源辅助（APC，蓝原脚本），基于 ALAS 下一代框架 Alasio。支持免模拟器官方网页云游戏与安卓 ADB，全自动日常委托、家园种田、养成与奇波捕捉规划、大世界寻路 | Azur Promilia (アズールプロミリア) auto bot & automation script",
+  "一句话": "《蓝色星原：旅谣》自动化脚本，支持云游戏和安卓 ADB",
+  "建库": "2026-12-01",
+  "时间": "2026-12-29 06:20"
+ },
+ {
+  "组": "实用 · 手机上能装",
+  "名字": "27Aaron/ZenTV",
+  "链接": "https://github.com/27Aaron/ZenTV",
+  "星": 80,
+  "语言": "Kotlin",
+  "原述": "轻量 Android TV 与安卓直播电视应用，免登录零广告，支持实时 EPG 与 7 天回看 | Ad-free live TV player for Android TV & mobile with EPG & catch-up",
+  "一句话": "免登录零广告的安卓电视直播应用，支持实时 EPG 和 7 天回看",
+  "建库": "2026-12-03",
+  "时间": "2026-12-29 06:20"
+ },
+ {
+  "组": "实用 · 手机上能装",
+  "名字": "furry-maimai-fork/folia-lite",
+  "链接": "https://github.com/furry-maimai-fork/folia-lite",
+  "星": 75,
+  "语言": "TypeScript",
+  "原述": "Folia-Lite：Folia 的安卓精简版，复用原版界面；原生 Kotlin 读取系统播放状态与歌词，并支持电脑/手机多端互控同步（被控端/控制端、局域网配对、样式/主题/歌词同步）",
+  "一句话": "Folia 安卓精简版，读系统播放状态和歌词，支持多端互控同步",
+  "建库": "2026-11-30",
+  "时间": "2026-12-29 06:20"
+ }
+]

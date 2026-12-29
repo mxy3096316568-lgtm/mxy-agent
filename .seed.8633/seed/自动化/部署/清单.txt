@@ -1,0 +1,49 @@
+# 部署清单
+# 接线.sh 照这张表把工作区里的脚本装到系统位置。
+# 加新钩子或新定时任务，改这里就行，不用改脚本。
+#
+# 格式：
+#   钩子 <文件名>          源在 自动化/钩子/，装到 ~/.termux/hooks/
+#   启动器 <文件名>        源在 自动化/启动器/，装到 ~/.local/bin/
+#   开机 <文件名>          源在 自动化/开机/，装到 ~/.termux/boot/
+#   任务 <ID> <启动器名> <间隔分钟>
+
+# ── 内核事件钩子 ──────────────────────────────
+# 内核每轮结束/出错/工具调用前后会直接执行这些，不经过 AI。
+钩子 turn_start.sh
+钩子 turn_end.sh
+钩子 turn_error.sh
+钩子 tool_before.sh
+钩子 tool_after.sh
+钩子 compress.sh
+
+# ── 定时任务启动器 ────────────────────────────
+# 安卓 job-scheduler 定期拉起，起包装作用（/sdcard 是 noexec）
+启动器 usage-check.sh
+启动器 weather-check.sh
+启动器 panel-up.sh
+启动器 backup-check.sh
+启动器 github-backup-check.sh
+启动器 oss-backup-check.sh
+启动器 ai-daily-check.sh
+启动器 gh-fun-check.sh
+
+# ── 开机脚本 ─────────────────────────────────
+# 需要装 Termux:Boot 应用，开机时执行。双保险，重新挂载定时任务。
+开机 boot-tasks.sh
+
+# ── 定时任务 ─────────────────────────────────
+# 格式：任务 <job-id> <启动器名> <间隔分钟>
+# 安卓限制：最小 15 分钟
+任务 6001 weather-check.sh 15
+任务 6002 usage-check.sh 15
+# 备份：每小时叫一次，脚本自己判断「今天还没备份过、且已过 3 点」才真跑
+任务 6003 backup-check.sh 60
+# GitHub 工作区备份：每 30 分钟叫一次，脚本自己判断「距上次成功满 6 小时」才真跑
+任务 6005 github-backup-check.sh 30
+# 阿里云 OSS 自动备份：每 30 分钟叫一次，脚本自己判断「距上次成功满 6 小时」才真跑
+任务 6006 oss-backup-check.sh 30
+# AI 早/晚报：每 15 分钟叫一次，脚本自己判断「到点且今天还没发」才真跑
+任务 6007 ai-daily-check.sh 15
+# GitHub 好玩的：每 15 分钟叫一次，脚本自己判断「过 6 点且今天还没发」才真跑
+任务 6008 gh-fun-check.sh 15
