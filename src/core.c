@@ -3420,6 +3420,129 @@ static void 回合结束钩子(Session *s, int 出错, const char *最近错误,
         else       hooks_run("turn_end", s, 末次回复, NULL, NULL, NULL);
 }
 
+/* 拼一轮请求：system 提示 + 历史消息渲染。失败时自己通知，返回 NULL。
+ * 从 session_send 拆出来的，逻辑一字未改。 */
+static cJSON *拼本轮请求(Session *s) {
+    cJSON *req = cJSON_CreateArray();
+    char *sysprompt = build_system_prompt(s->cfg, s);
+    cJSON *sys = cJSON_CreateObject();
+    int ready = req && sys && sysprompt && cJSON_AddStringToObject(sys, "role", "system") &&
+                cJSON_AddStringToObject(sys, "content", sysprompt) && cJSON_AddItemToArray(req, sys);
+    if (!ready) cJSON_Delete(sys);
+    free(sysprompt);
+
+    /* 图片已在每轮结束时折成带路径的占位（见 折叠全部图），历史里不再有 base64，
+     * 拼请求时把消息原样引用过去即可。 */
+    if (ready) ready = compress_render_messages(s, req);
+    if (!ready) {
+        cJSON_Delete(req);
+        通知(s, "系统", "无法构造完整请求，已停止发送");
+        return NULL;
+    }
+    return req;
+}
+
+/* 记这一轮的 assistant 消息（正文 + 全部 tool_calls）进历史。
+ * 从 session_send 拆出来的，逻辑一字未改。 */
+static void 记工具调用消息(Session *s, const LLMResult *r) {
+    cJSON *am = 新历史消息("assistant");
+    if (r->content.len > 0) {
+        char *落 = 落盘回复(s, r->content.data);
+        cJSON_AddStringToObject(am, "content", 落 ? 落 : r->content.data);
+        free(落);
+    } else {
+        cJSON_AddNullToObject(am, "content");
+    }
+
+    cJSON *tcs = cJSON_CreateArray();
+    for (int i = 0; i < r->call_count; i++) {
+        cJSON *tc = cJSON_CreateObject();
+        cJSON_AddStringToObject(tc, "id", r->calls[i].id);
+        cJSON_AddStringToObject(tc, "type", "function");
+
+        cJSON *fn = cJSON_CreateObject();
+        cJSON_AddStringToObject(fn, "name",
+                                r->calls[i].name ? r->calls[i].name : "");
+        /*
+         * 参数落盘（8.4.35）：这段代码执行完就没用了，
+         * 超长的不该每轮重发。落盘失败时保持原样，不影响执行。
+         */
+        const char *原参 = r->calls[i].arguments.data ? r->calls[i].arguments.data : "{}";
+        char *参 = 落盘参数(s, 原参);
+        cJSON_AddStringToObject(fn, "arguments", 参 ? 参 : 原参);
+        free(参);
+        cJSON_AddItemToObject(tc, "function", fn);
+
+        cJSON_AddItemToArray(tcs, tc);
+    }
+    cJSON_AddItemToObject(am, "tool_calls", tcs);
+    cJSON_AddItemToArray(s->messages, am);
+    /*
+     * 这里故意不存盘：此刻“调用已写、结果未写”，
+     * 一旦被杀就留下悬空 tool_call，整个会话会一直 400。
+     * 等整批结果都补齐后再落盘（见循环末尾）。
+     */
+}
+
+/* 连续只读护栏：到报警线给模型塞一句催促，到中止线通知并叫停。
+ * 返回 1 = 中止。从 session_send 拆出来的，逻辑一字未改。 */
+static int 只读护栏(Session *s, int 连续只读, int 只读报警阈, int 只读中止阈) {
+    if (只读报警阈 > 0 && 连续只读 == 只读报警阈) {
+        /* 只给模型看，不弹给用户：催它别再只看、直接动手 */
+        cJSON *um = 新历史消息("user");
+        char 催[256];
+        snprintf(催, sizeof(催),
+                 "已连续只读 %d 轮，没有任何改动。别再看，直接动手改，或者一句话说明卡在哪。",
+                 只读报警阈);
+        cJSON_AddStringToObject(um, "content", 催);
+        cJSON_AddItemToArray(s->messages, um);
+    } else if (只读中止阈 > 0 && 连续只读 >= 只读中止阈) {
+        char 停[128];
+        snprintf(停, sizeof(停), "已连续只读 %d 轮没动手，先停下来", 只读中止阈);
+        通知(s, "系统", 停);
+        return 1;
+    }
+    return 0;
+}
+
+/* 回合收尾：修历史、生成标题、剩余插话、折叠图、落盘、轮次上限提示。
+ * 返回更新后的 出错。从 session_send 拆出来的，逻辑一字未改。 */
+static int 回合收尾(Session *s, int 完成, int 出错, cJSON *tools) {
+    /* 收尾对账：任何提前退出（中断/上限/防重复）都可能留下悬空调用 */
+    if (修历史(s)) {
+        if (s->cb.on_text)
+            s->cb.on_text("系统", "已修复历史里未完成的工具调用记录", s->cb.ud);
+
+    }
+
+    if (完成 && s->cfg->auto_title && !s->标题已生成 && s->已用轮数 >= 1) {
+        生成标题(s);
+    }
+
+    /* 轮数用完还排着的插话，至少记进历史，别悄悄丢 */
+    {
+        int 忽略 = 0;
+        if (合并插话(s, &忽略) > 0)
+            通知(s, "系统", "插话已记下，但轮次用完了，没来得及回");
+    }
+    /* 图只在收到它的这一轮真发给模型；一轮结束就永久折成带路径的文字占位，
+     * 会话文件里不再留 base64，以后靠路径用「看图」重开。 */
+    折叠全部图(s->messages);
+    cJSON_Delete(tools);
+    if (存盘(s)) 出错 = 1;
+    if (!完成 && !出错) {
+        {
+            char 提示[256];
+            snprintf(提示, sizeof(提示),
+                     "达到模型请求轮次上限（MAX_TURNS=%d），任务尚未完成",
+                     s->cfg->max_turns);
+            通知(s, "系统", 提示);
+        }
+        出错 = 1;
+    }
+    return 出错;
+}
+
 int session_send(Session *s, const char *input) {
     if (!input || !*input) return -1;
 
@@ -3463,20 +3586,8 @@ int session_send(Session *s, const char *input) {
         if (session_compress_auto(s)) hooks_run("compress", s, NULL, NULL, NULL, NULL);
 
         /* 拼请求 */
-        cJSON *req = cJSON_CreateArray();
-        char *sysprompt = build_system_prompt(s->cfg, s);
-        cJSON *sys = cJSON_CreateObject();
-        int ready = req && sys && sysprompt && cJSON_AddStringToObject(sys, "role", "system") &&
-                    cJSON_AddStringToObject(sys, "content", sysprompt) && cJSON_AddItemToArray(req, sys);
-        if (!ready) cJSON_Delete(sys);
-        free(sysprompt);
-
-        /* 图片已在每轮结束时折成带路径的占位（见 折叠全部图），历史里不再有 base64，
-         * 拼请求时把消息原样引用过去即可。 */
-        if (ready) ready = compress_render_messages(s, req);
-        if (!ready) {
-            cJSON_Delete(req);
-            通知(s, "系统", "无法构造完整请求，已停止发送");
+        cJSON *req = 拼本轮请求(s);
+        if (!req) {
             出错 = 1;
             break;
         }
@@ -3565,38 +3676,7 @@ int session_send(Session *s, const char *input) {
         /* 逐项判定：合法的照常执行，不合法的补占位结果并点名，不做整批作废。 */
 
         /* 有工具调用：先记 assistant 消息 */
-        cJSON *am = 新历史消息("assistant");
-        if (r.content.len > 0) {
-            char *落 = 落盘回复(s, r.content.data);
-            cJSON_AddStringToObject(am, "content", 落 ? 落 : r.content.data);
-            free(落);
-        } else {
-            cJSON_AddNullToObject(am, "content");
-        }
-
-        cJSON *tcs = cJSON_CreateArray();
-        for (int i = 0; i < r.call_count; i++) {
-            cJSON *tc = cJSON_CreateObject();
-            cJSON_AddStringToObject(tc, "id", r.calls[i].id);
-            cJSON_AddStringToObject(tc, "type", "function");
-
-            cJSON *fn = cJSON_CreateObject();
-            cJSON_AddStringToObject(fn, "name",
-                                    r.calls[i].name ? r.calls[i].name : "");
-            /*
-             * 参数落盘（8.4.35）：这段代码执行完就没用了，
-             * 超长的不该每轮重发。落盘失败时保持原样，不影响执行。
-             */
-            const char *原参 = r.calls[i].arguments.data ? r.calls[i].arguments.data : "{}";
-            char *参 = 落盘参数(s, 原参);
-            cJSON_AddStringToObject(fn, "arguments", 参 ? 参 : 原参);
-            free(参);
-            cJSON_AddItemToObject(tc, "function", fn);
-
-            cJSON_AddItemToArray(tcs, tc);
-        }
-        cJSON_AddItemToObject(am, "tool_calls", tcs);
-        cJSON_AddItemToArray(s->messages, am);
+        记工具调用消息(s, &r);
         /*
          * 这里故意不存盘：此刻“调用已写、结果未写”，
          * 一旦被杀就留下悬空 tool_call，整个会话会一直 400。
@@ -3605,55 +3685,10 @@ int session_send(Session *s, const char *input) {
 
         if (执行一批工具(s, &r, 上次签名, sizeof(上次签名), &重复次数, &连续只读,
                           见过, &见过数)) 出错 = 1;
-        else if (只读报警阈 > 0 && 连续只读 == 只读报警阈) {
-            /* 只给模型看，不弹给用户：催它别再只看、直接动手 */
-            cJSON *um = 新历史消息("user");
-            char 催[256];
-            snprintf(催, sizeof(催),
-                     "已连续只读 %d 轮，没有任何改动。别再看，直接动手改，或者一句话说明卡在哪。",
-                     只读报警阈);
-            cJSON_AddStringToObject(um, "content", 催);
-            cJSON_AddItemToArray(s->messages, um);
-        } else if (只读中止阈 > 0 && 连续只读 >= 只读中止阈) {
-            char 停[128];
-            snprintf(停, sizeof(停), "已连续只读 %d 轮没动手，先停下来", 只读中止阈);
-            通知(s, "系统", 停);
-            出错 = 1;
-        }
+        else if (只读护栏(s, 连续只读, 只读报警阈, 只读中止阈)) 出错 = 1;
     }
 
-    /* 收尾对账：任何提前退出（中断/上限/防重复）都可能留下悬空调用 */
-    if (修历史(s)) {
-        if (s->cb.on_text)
-            s->cb.on_text("系统", "已修复历史里未完成的工具调用记录", s->cb.ud);
-
-    }
-
-    if (完成 && s->cfg->auto_title && !s->标题已生成 && s->已用轮数 >= 1) {
-        生成标题(s);
-    }
-
-    /* 轮数用完还排着的插话，至少记进历史，别悄悄丢 */
-    {
-        int 忽略 = 0;
-        if (合并插话(s, &忽略) > 0)
-            通知(s, "系统", "插话已记下，但轮次用完了，没来得及回");
-    }
-    /* 图只在收到它的这一轮真发给模型；一轮结束就永久折成带路径的文字占位，
-     * 会话文件里不再留 base64，以后靠路径用「看图」重开。 */
-    折叠全部图(s->messages);
-    cJSON_Delete(tools);
-    if (存盘(s)) 出错 = 1;
-    if (!完成 && !出错) {
-        {
-            char 提示[256];
-            snprintf(提示, sizeof(提示),
-                     "达到模型请求轮次上限（MAX_TURNS=%d），任务尚未完成",
-                     s->cfg->max_turns);
-            通知(s, "系统", 提示);
-        }
-        出错 = 1;
-    }
+    出错 = 回合收尾(s, 完成, 出错, tools);
 
     /* 每 N 轮更新交接 */
     if (!出错 && !g_llm_abort && s->cfg->handoff_every > 0 && s->已用轮数 % s->cfg->handoff_every == 0) {
