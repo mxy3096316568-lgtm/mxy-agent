@@ -548,9 +548,73 @@ static void 收尾子进程(pid_t child, int *status, int *已收尸) {
     }
 }
 
-static char *捕获子进程(const char *cmd, const char *cwd, int timeout_sec, const char *plugin_args) {
-    int 上限 = 捕获显示上限;
+/* 子进程跑着时终端上按了键：ESC / ^C 就让这次命令收摊。
+ * 返回 1 = 用户打断（调用方负责把 中断 置 1 并跳出主循环）。
+ * 从 捕获子进程 拆出来的，逻辑一字未改。 */
+static int 子进程按键打断(pid_t child) {
+    int 继续 = 1;
+    if (g_ui_key_unit) {
+        继续 = g_ui_key_unit();
+    } else {
+        unsigned char k = 0;
+        if (read(STDIN_FILENO, &k, 1) == 1 && (k == 0x1b || k == 0x03)) 继续 = 0;
+    }
+    if (!继续) {
+        g_llm_abort = 1;
+        kill(-child, SIGKILL);
+        kill(child, SIGKILL);
+        return 1;
+    }
+    return 0;
+}
 
+/* 排空一次子进程输出：每轮最多 64 块 × 4KiB，持续输出时也能及时回到
+ * 心跳和超时检查。逻辑与原来内联那段一字不差。 */
+static void 读子进程块(int fd, StrBuf *out, int 上限, int *截断, int *读到尾) {
+    for (int block = 0; block < 64 && !g_llm_abort; block++) {
+        char buf[4096];
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n > 0) {
+            size_t room = (size_t)上限 - out->len;
+            size_t keep = (size_t)n < room ? (size_t)n : room;
+            sb_append_len(out, buf, keep);
+            if (keep < (size_t)n) *截断 = 1;
+            continue;
+        }
+        if (n == 0) *读到尾 = 1;
+        else if (errno == EINTR) continue;
+        else if (errno != EAGAIN && errno != EWOULDBLOCK) *读到尾 = 1;
+        break;
+    }
+}
+
+/* 把「跑完了」这一段拼成给模型看的结果文本。
+ * 调用方负责 sb_free(out)。从 捕获子进程 拆出来的，逻辑一字未改。 */
+static char *子进程收尾结果(StrBuf *out, int 时限, int 中断, int 超时, int 截断, int status) {
+    int code = -1;
+    if (WIFEXITED(status)) code = WEXITSTATUS(status);
+    else if (WIFSIGNALED(status)) code = 128 + WTERMSIG(status);
+
+    StrBuf result;
+    sb_init(&result);
+    if (中断) sb_append(&result, "[已中断]");
+    else if (超时) sb_printf(&result, "[超时 %d 秒，命令已终止]", 时限);
+    else if (WIFSIGNALED(status)) sb_printf(&result, "[被信号 %d 终止]", WTERMSIG(status));
+    else sb_printf(&result, "[退出码 %d]", code);
+
+    if (截断) sb_append(&result, "\n…（输出超过 4MB，已截断）");
+    if (out->len == 0) {
+        sb_append(&result, "\n（无输出：stdout 和 stderr 都是空的）");
+    } else {
+        sb_append(&result, "\n");
+        sb_append(&result, out->data ? out->data : "");
+    }
+    return sb_take(&result);
+}
+
+/* 拼好命令行（cd 前缀 + 2>&1）并起子进程，返回输出 fd（失败 -1）。
+ * 从 捕获子进程 拆出来的，逻辑一字未改。 */
+static int 起命令管道(const char *cmd, const char *cwd, const char *plugin_args, pid_t *child) {
     StrBuf full;
     sb_init(&full);
     if (cwd && *cwd) {
@@ -561,9 +625,17 @@ static char *捕获子进程(const char *cmd, const char *cwd, int timeout_sec, 
     sb_append(&full, cmd);
     sb_append(&full, " 2>&1");
 
-    pid_t child = -1;
-    int fd = 起子进程fd(full.data ? full.data : "", plugin_args, &child);
+    *child = -1;
+    int fd = 起子进程fd(full.data ? full.data : "", plugin_args, child);
     sb_free(&full);
+    return fd;
+}
+
+static char *捕获子进程(const char *cmd, const char *cwd, int timeout_sec, const char *plugin_args) {
+    int 上限 = 捕获显示上限;
+
+    pid_t child = -1;
+    int fd = 起命令管道(cmd, cwd, plugin_args, &child);
     if (fd < 0) return str_dup("启动命令失败");
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
 
@@ -618,40 +690,13 @@ static char *捕获子进程(const char *cmd, const char *cwd, int timeout_sec, 
         if (r == 0) continue;
 
         if (能读键盘 && FD_ISSET(STDIN_FILENO, &rfds)) {
-            int 继续 = 1;
-            if (g_ui_key_unit) {
-                继续 = g_ui_key_unit();
-            } else {
-                unsigned char k = 0;
-                if (read(STDIN_FILENO, &k, 1) == 1 && (k == 0x1b || k == 0x03)) 继续 = 0;
-            }
-            if (!继续) {
-                中断 = g_llm_abort = 1;
-                kill(-child, SIGKILL);
-                kill(child, SIGKILL);
-                break;
-            }
+            if (子进程按键打断(child)) { 中断 = 1; break; }
             continue;
         }
 
         if (!FD_ISSET(fd, &rfds)) continue;
 
-        /* 每轮最多排空 256 KiB，持续输出时也能及时回到心跳和超时检查。 */
-        for (int block = 0; block < 64 && !g_llm_abort; block++) {
-            char buf[4096];
-            ssize_t n = read(fd, buf, sizeof(buf));
-            if (n > 0) {
-                size_t room = (size_t)上限 - out.len;
-                size_t keep = (size_t)n < room ? (size_t)n : room;
-                sb_append_len(&out, buf, keep);
-                if (keep < (size_t)n) 截断 = 1;
-                continue;
-            }
-            if (n == 0) 读到尾 = 1;
-            else if (errno == EINTR) continue;
-            else if (errno != EAGAIN && errno != EWOULDBLOCK) 读到尾 = 1;
-            break;
-        }
+        读子进程块(fd, &out, 上限, &截断, &读到尾);
     }
 
     close(fd);
@@ -661,27 +706,9 @@ static char *捕获子进程(const char *cmd, const char *cwd, int timeout_sec, 
 
     去掉半个字(&out);
 
-    int code = -1;
-    if (WIFEXITED(status)) code = WEXITSTATUS(status);
-    else if (WIFSIGNALED(status)) code = 128 + WTERMSIG(status);
-
-    StrBuf result;
-    sb_init(&result);
-    if (中断) sb_append(&result, "[已中断]");
-    else if (超时) sb_printf(&result, "[超时 %d 秒，命令已终止]", 时限);
-    else if (WIFSIGNALED(status)) sb_printf(&result, "[被信号 %d 终止]", WTERMSIG(status));
-    else sb_printf(&result, "[退出码 %d]", code);
-
-    if (截断) sb_append(&result, "\n…（输出超过 4MB，已截断）");
-    if (out.len == 0) {
-        sb_append(&result, "\n（无输出：stdout 和 stderr 都是空的）");
-    } else {
-        sb_append(&result, "\n");
-        sb_append(&result, out.data ? out.data : "");
-    }
-
+    char *结果 = 子进程收尾结果(&out, 时限, 中断, 超时, 截断, status);
     sb_free(&out);
-    return sb_take(&result);
+    return 结果;
 }
 
 static char *跑命令捕获(const char *cmd, const char *cwd, int timeout_sec, int max_out) {
