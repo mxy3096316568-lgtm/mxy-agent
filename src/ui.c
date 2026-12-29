@@ -2747,11 +2747,20 @@ static void 开始请求(TUI *t) {
 }
 
 /* 找最新的一张图片：用户不给路径时用。 */
-static char *最新图片(void) {
-    static const char *目录[] = {
+static char *最新图片(const char *工作区) {
+    /* 系统相册目录写死；工作区里的 03-临时 跟着 cfg->workspace 走 */
+    static const char *固定目录[] = {
         "/sdcard/DCIM/Screenshots", "/sdcard/Pictures/Screenshots",
-        "/sdcard/Pictures", "/sdcard/Download", "/sdcard/MXY/03-临时", NULL
+        "/sdcard/Pictures", "/sdcard/Download", NULL
     };
+    char 临时目录[MAX_PATH_LEN];
+    snprintf(临时目录, sizeof(临时目录), "%s/03-临时",
+             工作区 && *工作区 ? 工作区 : MXY_DEFAULT_WORKSPACE);
+    const char *目录[6];
+    int 目录数 = 0;
+    for (int i = 0; 固定目录[i]; i++) 目录[目录数++] = 固定目录[i];
+    目录[目录数++] = 临时目录;
+    目录[目录数] = NULL;
     const char *后缀[] = {".png", ".jpg", ".jpeg", ".webp", ".gif", NULL};
     char *best = NULL;
     long best_t = 0;
@@ -2775,7 +2784,7 @@ static char *最新图片(void) {
 }
 
 static void 附加图片(TUI *t, const char *arg) {
-    char *path = *arg ? str_dup(arg) : 最新图片();
+    char *path = *arg ? str_dup(arg) : 最新图片(t->cfg ? t->cfg->workspace : NULL);
     if (!path) {
         加折行(t, "", "系统: 没找到图片。用法 /img 图片路径，例如 /img /sdcard/DCIM/Screenshots/a.jpg", COL_SYS);
         重绘(t);

@@ -50,7 +50,7 @@ void config_init(Config *c) {
              "https://api.deepseek.com/v1/chat/completions");
     snprintf(c->model, sizeof(c->model), "deepseek-chat");
     snprintf(c->reasoning, sizeof(c->reasoning), "medium");
-    snprintf(c->workspace, sizeof(c->workspace), "/sdcard/MXY");
+    snprintf(c->workspace, sizeof(c->workspace), "%s", MXY_DEFAULT_WORKSPACE);
 
     c->temperature = -1.0; /* 9.1.6：默认不发，保持服务端默认行为 */
     c->max_tokens = 0;
@@ -166,9 +166,9 @@ void config_locate(char *out, size_t n) {
                     /* 指针失效：回退，不拦路 */
                     fprintf(stderr,
                             "提示：工作区指针失效（%s 下没有 配置/config.txt），"
-                            "已临时改用 /sdcard/MXY。\n"
+                            "已临时改用 %s。\n"
                             "      需要恢复原工作区就改回来：echo '%s' > %s\n",
-                            line, line, ptr);
+                            line, MXY_DEFAULT_WORKSPACE, line, ptr);
                 }
                 free(content);
             }
@@ -176,7 +176,7 @@ void config_locate(char *out, size_t n) {
     }
 
     /* 3. 默认 */
-    snprintf(out, n, "/sdcard/MXY/配置/config.txt");
+    snprintf(out, n, "%s/配置/config.txt", MXY_DEFAULT_WORKSPACE);
 }
 
 /* ============================================================

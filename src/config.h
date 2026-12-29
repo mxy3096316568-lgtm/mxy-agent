@@ -16,6 +16,9 @@
 
 #define MAX_PATH_LEN 1024
 
+/* 默认工作区。唯一写死的地方，别处一律用宏或用 cfg->workspace。 */
+#define MXY_DEFAULT_WORKSPACE "/sdcard/MXY"
+
 typedef struct {
     /* 模型 */
     char api_key[512];
