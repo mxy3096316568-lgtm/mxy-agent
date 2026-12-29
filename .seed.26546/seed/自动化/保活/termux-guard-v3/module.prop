@@ -1,6 +1,0 @@
-id=termux-guard
-name=Termux 常驻守卫
-version=v3.2
-versionCode=6
-author=MXY
-description=心跳保活：sshd(2223) 和 Tailscale VPN 每 30 秒自检、掉了自动拉起；开机自动亮屏解屏常亮；进程 oom_score_adj 钉 -1000；Termux 后台解限；同时看护副机电量/温度监控脚本 mxy-battmon.sh。日志 /data/local/tmp/termux-guard.log

@@ -1,7 +1,0 @@
-tool gates match golden: passed
-key dispatch match golden: passed
-read_file_limited: all tests passed
-已创建并挂上（Termux:Tasker 里能看到这个脚本了）
-tool read UTF-8 boundary and Tasker wrapper: passed
-failed compiler preserves existing executables: passed
-DONE rc=0
