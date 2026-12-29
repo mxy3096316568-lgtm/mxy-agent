@@ -3168,7 +3168,10 @@ static void 追加输入(TUI *t, const char *s, size_t n) {
     /* 9.1.5 兜底闸：非法 UTF-8 字节一律丢掉，既不显示也不发出去 */
     {
         char 干净[8192];
-        size_t 留 = 只留合法utf8(s, n, 干净);
+        /* 只留合法utf8 不知道 dst 多大，这里显式给它上界（调用方的 n 现在都 < 8191，
+           但别再靠调用方自觉） */
+        size_t 输入长 = n < sizeof(干净) ? n : sizeof(干净) - 1;
+        size_t 留 = 只留合法utf8(s, 输入长, 干净);
         if (留 == 0) return;
         /* 9.1.6：插在光标位置，不是永远追加到末尾 */
         if (t->input_pos < 0) t->input_pos = 0;

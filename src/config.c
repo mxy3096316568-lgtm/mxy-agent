@@ -224,14 +224,18 @@ static int parse_ratio(const char *v, double min, double max, double *out) {
  * 结果请求打到 /v1 上，服务端返回 404 纯文本，看起来就是“没有返回内容”。
  * 这里在末尾是 /v1 时自动补全。
  */
-static void 规范端点(char *e) {
-    if (!e || !*e) return;
+static int 规范端点(char *e, size_t size) {
+    if (!e || !*e) return 0;
     size_t n = strlen(e);
     while (n > 0 && e[n - 1] == '/') e[--n] = '\0';
-    if (strstr(e, "/chat/completions")) return;
+    if (strstr(e, "/chat/completions")) return 0;
     if (n >= 3 && strcmp(e + n - 3, "/v1") == 0) {
-        strncat(e, "/chat/completions", 512 - strlen(e) - 1);
+        static const char 尾[] = "/chat/completions";
+        /* 装不下就整条判无效，不截出半个 URL */
+        if (n + sizeof(尾) > size) return -1;
+        memcpy(e + n, 尾, sizeof(尾));
     }
+    return 0;
 }
 
 /* ============================================================
@@ -363,7 +367,7 @@ static int read_config(Config *c) {
     int complete = n < 0 && feof(file) && !ferror(file);
     free(line);
     if (fclose(file) || !complete || !recognized) return -1;
-    规范端点(c->endpoint);
+    if (规范端点(c->endpoint, sizeof(c->endpoint)) < 0) return -1;
     if (!c->model[0] || !c->endpoint[0] || !c->workspace[0] ||
         c->prompt_at >= c->clean_at || c->clean_at >= c->archive_at) return -1;
     return 0;
