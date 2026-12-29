@@ -3389,6 +3389,91 @@ static int 是写类工具(const char *name, cJSON *args) {
     return 0;
 }
 
+/*
+ * 9.1.19（批5-5）：工具失败熔断。
+ *
+ * 同一个工具连续失败 熔断阈值 次（中间成功一次就清零），这一轮就不再执行它，
+ * 改给模型一句「换个说法」的提示，逼它换办法或者先问人。
+ *
+ * 怎么算「失败」—— 不看工具自己怎么措辞，按可信度分三档打分：
+ *   1) 硬信号（一票定案）
+ *      · 执行命令/跑Python：结果以「[退出码 N]」开头且 N != 0；
+ *        「[超时 …]」「[被信号 …]」「[已中断]」开头
+ *      · 结果以「错误：」「失败：」开头
+ *   2) 结构性信号（一票定案）
+ *      · 结果全文 ≤ 300 字节（错误说明都短，长输出是正经内容，不参与打词）
+ *        且开头 120 字节里出现拒绝/无效/缺参一类词
+ *   3) 反证（命中就不算失败）
+ *      · 出现「已修改」「已写入」「已保存」「已创建」「✓」这类成功回执
+ * 认不出来就当没失败 —— 宁可漏一次，也不要冤枉一个干活的工具。
+ */
+#define 熔断阈值 3
+#define 熔断表长 8
+typedef struct {
+    char 名[64];
+    int  次数;
+} 工具失败闸;
+
+static int 结果像失败(const char *result) {
+    if (!result || !*result) return 0;
+
+    /* 1) 硬信号 */
+    if (str_starts(result, "[退出码 ")) return !str_starts(result, "[退出码 0]");
+    if (str_starts(result, "[超时") || str_starts(result, "[被信号")) return 1;
+    if (str_starts(result, "[已中断]")) return 1;
+    if (str_starts(result, "错误：") || str_starts(result, "失败：")) return 1;
+
+    /* 3) 反证：已经干成了就别当失败 */
+    static const char *成功词[] = {
+        "已修改", "已写入", "已保存", "已创建", "已删除", "已复制", "已上传",
+        "已发送", "已新建", "退出码 0", "✓", NULL
+    };
+    for (int i = 0; 成功词[i]; i++)
+        if (strstr(result, 成功词[i])) return 0;
+
+    /* 2) 结构化措辞：只在小结果里认词，长正文不参与 */
+    if (strlen(result) > 300) return 0;
+    static const char *失败词[] = {
+        "失败", "找不到", "不存在", "参数无效", "没有这个工具", "读不了",
+        "没找到要替换的原文", "需要给", "需要提供", "缺少", "无法", "不能为空",
+        "为空", "已跳过", "不在本次可用", "拒绝", "超时", "不允许", "无效", NULL
+    };
+    for (int i = 0; 失败词[i]; i++)
+        if (strstr(result, 失败词[i])) return 1;
+    return 0;
+}
+
+/* 记一次结果：失败累加，成功清零。返回累加后的次数。 */
+static int 记工具结果(工具失败闸 *闸, const char *name, int 是失败) {
+    if (!闸 || !name || !*name) return 0;
+    int 位 = -1, 空位 = -1;
+    for (int i = 0; i < 熔断表长; i++) {
+        if (闸[i].名[0] && !strcmp(闸[i].名, name)) { 位 = i; break; }
+        if (!闸[i].名[0] && 空位 < 0) 空位 = i;
+    }
+    if (位 < 0) {
+        if (!是失败) return 0;              /* 没记录又没失败，不用占位 */
+        if (空位 < 0) {                     /* 表满了：挤掉次数最少的 */
+            空位 = 0;
+            for (int i = 1; i < 熔断表长; i++)
+                if (闸[i].次数 < 闸[空位].次数) 空位 = i;
+        }
+        位 = 空位;
+        snprintf(闸[位].名, sizeof(闸[位].名), "%s", name);
+        闸[位].次数 = 0;
+    }
+    闸[位].次数 = 是失败 ? 闸[位].次数 + 1 : 0;
+    return 闸[位].次数;
+}
+
+/* 这个工具是不是已经被熔断了（连着失败够数了） */
+static int 已熔断(工具失败闸 *闸, const char *name) {
+    if (!闸 || !name) return 0;
+    for (int i = 0; i < 熔断表长; i++)
+        if (闸[i].名[0] && !strcmp(闸[i].名, name)) return 闸[i].次数 >= 熔断阈值;
+    return 0;
+}
+
 /* 9.1.10：给工具返回正文算一个 FNV-1a 64 位指纹（只看前 8KB），用来判断「有没有新信息」 */
 #define 指纹表长 32
 static int 算指纹(const char *s, uint64_t *out) {
@@ -3405,7 +3490,7 @@ static int 算指纹(const char *s, uint64_t *out) {
 /* 逐条执行本轮模型返回的工具调用；返回 1 = 出错（本轮要中止），0 = 正常 */
 static int 执行一批工具(Session *s, LLMResult *r, char *上次签名, size_t 签名长,
                         int *重复次数, int *连续只读,
-                        uint64_t *见过, int *见过数) {
+                        uint64_t *见过, int *见过数, 工具失败闸 *闸) {
     int 出错 = 0;
     int 本批有写 = 0;
     int 本批有新信息 = 0;
@@ -3508,6 +3593,22 @@ static int 执行一批工具(Session *s, LLMResult *r, char *上次签名, size
             *重复次数 = 0;
         }
 
+        /* 9.1.19（批5-5）：这个工具本轮已经连错够数 → 不再执行，换一句话劝它换办法 */
+        if (已熔断(闸, name)) {
+            cJSON *tm = 新历史消息("tool");
+            cJSON_AddStringToObject(tm, "tool_call_id",
+                                    r->calls[i].id ? r->calls[i].id : "call_0");
+            char 劝[512];
+            snprintf(劝, sizeof(劝),
+                     "「%.60s」这个工具本轮已经连着失败 %d 次，我这边不再执行它了。"
+                     "先回头看清前面那几条报错的原因，换个办法（改参数、换工具、"
+                     "先读文件确认路径），或者直接跟我说卡在哪，问我该怎么走。",
+                     name, 熔断阈值);
+            cJSON_AddStringToObject(tm, "content", 劝);
+            cJSON_AddItemToArray(s->messages, tm);
+            continue;
+        }
+
         /* 摘要给界面看 */
         if (s->cb.on_tool) {
             char 摘要[256] = {0};
@@ -3530,6 +3631,9 @@ static int 执行一批工具(Session *s, LLMResult *r, char *上次签名, size
         }
 
         char *result = execute_tool(s, name, r->calls[i].args);
+
+        /* 9.1.19：连着失败就往上加，成功一次清零（结果是不是失败 见 结果像失败） */
+        记工具结果(闸, name, 结果像失败(result));
 
         /* 9.1.10：工具返回正文没见过的内容 → 算拿到新信息（同一份文件再看一遍不算） */
         if (result && 见过 && 见过数) {
@@ -3763,6 +3867,7 @@ int session_send(Session *s, const char *input) {
     int 连续只读 = 0;         /* 9.1.10：连续「没动手也没新信息」的轮数（护栏） */
     uint64_t 见过[指纹表长] = {0};   /* 9.1.10：本回合见过的工具输出指纹 */
     int 见过数 = 0;
+    工具失败闸 熔断闸[熔断表长] = {{0}};   /* 9.1.19：本回合各工具连错计数 */
     int 只读报警阈 = s->cfg->只读报警;
     int 只读中止阈 = s->cfg->只读中止;
     /* 9.1.11：只读报警 = 0 是总开关 —— 报警关了就连中止一起关，整道护栏不看 */
@@ -3879,7 +3984,7 @@ int session_send(Session *s, const char *input) {
          */
 
         if (执行一批工具(s, &r, 上次签名, sizeof(上次签名), &重复次数, &连续只读,
-                          见过, &见过数)) 出错 = 1;
+                          见过, &见过数, 熔断闸)) 出错 = 1;
         else if (只读护栏(s, 连续只读, 只读报警阈, 只读中止阈)) 出错 = 1;
     }
 
