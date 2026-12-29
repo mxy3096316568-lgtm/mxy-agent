@@ -239,8 +239,9 @@ static void 规范端点(char *e) {
  * ============================================================ */
 
 static int set_str(char *dst, size_t size, const char *val) {
-    if (strlen(val) >= size) return -1;
-    strcpy(dst, val);
+    size_t len = strlen(val);
+    if (len >= size) return -1;
+    memcpy(dst, val, len + 1);   /* 上面已确认装得下，不走 snprintf 静默截断 */
     return 1;
 }
 
@@ -376,13 +377,15 @@ static int load_snapshot(Config *c, const char *path, int reload, int keep_works
     config_init(&next);
     if (!path || !*path) path = c->config_path;
     if (*path) {
-        if (strlen(path) >= sizeof(next.config_path)) return -1;
-        strcpy(next.config_path, path);
+        size_t len = strlen(path);
+        if (len >= sizeof(next.config_path)) return -1;
+        memcpy(next.config_path, path, len + 1);   /* 长度已确认装得下 */
     } else {
         config_locate(next.config_path, sizeof(next.config_path));
     }
     /* 首次启动即使配置缺失，也保留定位结果供 --配置 和诊断显示。 */
-    if (!reload && !c->config_path[0]) strcpy(c->config_path, next.config_path);
+    if (!reload && !c->config_path[0])
+        snprintf(c->config_path, sizeof(c->config_path), "%s", next.config_path);
     if (read_config(&next)) return -1;
     if (reload && (!next.api_key[0] || !dir_exists(next.workspace))) return -1;
     int changed = strcmp(c->workspace, next.workspace) != 0;

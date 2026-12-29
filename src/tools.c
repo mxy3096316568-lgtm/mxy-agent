@@ -91,8 +91,9 @@ char *safe_path(const Config *cfg, const char *path, char *err, size_t errlen) {
     if (realpath(candidate, resolved) == NULL) {
         /* 从最长的已存在祖先开始。缺失部分只接受普通名字，悬空链接也拒绝。 */
         char prefix[PATH_MAX];
-        if (strlen(candidate) >= sizeof(prefix)) goto invalid_path;
-        strcpy(prefix, candidate);
+        size_t clen = strlen(candidate);
+        if (clen >= sizeof(prefix)) goto invalid_path;
+        memcpy(prefix, candidate, clen + 1);   /* 长度上面已查 */
         size_t cut = strlen(prefix);
         while (realpath(prefix, resolved) == NULL) {
             struct stat st;
@@ -100,7 +101,7 @@ char *safe_path(const Config *cfg, const char *path, char *err, size_t errlen) {
             char *slash = strrchr(prefix, '/');
             if (!slash || !slash[1] || !strcmp(slash + 1, ".") || !strcmp(slash + 1, "..")) goto invalid_path;
             cut = (size_t)(slash - prefix);
-            if (!cut) { strcpy(resolved, "/"); break; }
+            if (!cut) { resolved[0] = '/'; resolved[1] = '\0'; break; }
             *slash = '\0';
         }
         const char *suffix = candidate + cut;
@@ -231,7 +232,7 @@ static int 写工作区文件(const Config *cfg, const char *path, const char *c
     int dir = open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dir < 0) return -1;
     char parts[PATH_MAX];
-    strcpy(parts, path + len + (len > 1));
+    snprintf(parts, sizeof(parts), "%s", path + len + (len > 1));   /* path 来自 realpath，≤ PATH_MAX */
     char *leaf = parts, *slash;
     while ((slash = strchr(leaf, '/')) != NULL) {
         *slash = '\0';
@@ -1567,7 +1568,8 @@ static char *工具_自动化(const Config *cfg, cJSON *args, void *ctx) {
         char *td = 任务家目录();
         char *f = path_join(td, name);
         char *f2 = malloc(strlen(f) + 4);
-        sprintf(f2, "%s.sh", f);
+        if (!f2) { free(f); free(td); return str_dup("内存不够"); }
+        snprintf(f2, strlen(f) + 4, "%s.sh", f);
         StrBuf sb; sb_init(&sb);
         char *qscript = sh_quote(f2);
         sb_printf(&sb, "bash %s 2>&1 | tail -40", qscript);
@@ -1584,7 +1586,7 @@ static char *工具_自动化(const Config *cfg, cJSON *args, void *ctx) {
         char *td = 任务家目录();
         char *f = path_join(td, name);
         char *sh = malloc(strlen(f) + 4);
-        if (sh) { sprintf(sh, "%s.sh", f); unlink(sh); free(sh); }
+        if (sh) { snprintf(sh, strlen(f) + 4, "%s.sh", f); unlink(sh); free(sh); }
         free(f); free(td); free(d); free(ad);
         return str_dup("已删除（连钩子一起）");
     }
