@@ -430,7 +430,7 @@ static void 接口(Config *cfg) {
     printf("   BUSY / SESSION / TITLE / TURN / MODEL / PID / UPDATED\n");
     printf("   用量出口 ~/.mxy/usage.log：每次请求返回追加一行 JSON（-p 也写）\n");
     printf("   {\"ts\",\"model\",\"prompt_tokens\",\"completion_tokens\","
-           "\"cached_tokens\",\"turn\",\"session\"}\n");
+           "\"cached_tokens\",\"reasoning_tokens\",\"turn\",\"session\"}\n");
     printf("   超过 10MB 滚动为 usage.log.1；钩子可用 MXY_USAGE_FILE 取路径\n\n");
 
     printf("10. 入站 FIFO ~/.mxy/inbox（写一行 = 一句用户输入，接当前会话）\n");

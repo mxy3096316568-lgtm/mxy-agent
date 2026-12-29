@@ -11,7 +11,7 @@
 #define _GNU_SOURCE
 #endif
 #include "compress.h"
-#include "core.h"
+#include "session.h"
 #include "util.h"
 
 #include <limits.h>

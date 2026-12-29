@@ -26,6 +26,11 @@ with tempfile.TemporaryDirectory(prefix='mxy-review-') as directory:
     assert got.stdout == want, '工具闸门行为变了（与 golden 不符）'
     print('tool gates match golden: passed', flush=True)
 
+    breaker = root / 'breaker'
+    subprocess.run([cc, *flags, '-o', str(breaker), 'test/test_tool_breaker.c',
+                    *gate_sources, '-lm'], check=True)
+    subprocess.run([str(breaker)], check=True)
+
     keys = root / 'keys'
     key_sources = [path for path in sources if path.split('/')[-1] != 'ui.c']
     subprocess.run([cc, *flags, '-o', str(keys), 'test/test_keys.c',

@@ -3,3 +3,4 @@
 mxy
 __pycache__/
 *.pyc
+.seed.*/

@@ -16,7 +16,7 @@
 #define _GNU_SOURCE
 #endif
 #include "tools.h"
-#include "core.h"
+#include "session.h"
 #include "kits.h"
 #include "llm.h"
 #include "util.h"
@@ -170,10 +170,10 @@ static void 人类大小(long bytes, char *out, size_t n) {
 
 static void 去掉半个字(StrBuf *b);
 
-static char *工具_读文件(const Config *cfg, cJSON *args, void *ctx) {
-    (void)ctx;
+/* 读一个文件（p 还没规范化）。单读和批量读共用这一份。 */
+static char *读文件_单个(const Config *cfg, const char *原路径) {
     char err[512] = {0};
-    char *path = safe_path(cfg, arg_str(args, "path", ""), err, sizeof(err));
+    char *path = safe_path(cfg, 原路径, err, sizeof(err));
     if (!path) return str_dup(err);
 
     size_t len = 0;
@@ -217,6 +217,29 @@ static char *工具_读文件(const Config *cfg, cJSON *args, void *ctx) {
 
     free(content);
     free(path);
+    return sb_take(&out);
+}
+
+static char *工具_读文件(const Config *cfg, cJSON *args, void *ctx) {
+    (void)ctx;
+    cJSON *paths = args ? cJSON_GetObjectItemCaseSensitive(args, "paths") : NULL;
+    if (!cJSON_IsArray(paths))
+        return 读文件_单个(cfg, arg_str(args, "path", ""));
+
+    StrBuf out;
+    sb_init(&out);
+    int 数 = 0;
+    cJSON *it = NULL;
+    cJSON_ArrayForEach(it, paths) {
+        if (!cJSON_IsString(it) || !it->valuestring || !*it->valuestring) continue;
+        数++;
+        char *r = 读文件_单个(cfg, it->valuestring);
+        sb_printf(&out, "=== %s ===\n", it->valuestring);
+        sb_append(&out, r ? r : "");
+        if (r && *r && r[strlen(r) - 1] != '\n') sb_append_char(&out, '\n');
+        free(r);
+    }
+    if (数 == 0) { sb_free(&out); return str_dup("paths 里没有可用的路径"); }
     return sb_take(&out);
 }
 
@@ -332,9 +355,8 @@ static char *工具_改文件(const Config *cfg, cJSON *args, void *ctx) {
     return sb_take(&out);
 }
 
-static char *工具_列目录(const Config *cfg, cJSON *args, void *ctx) {
-    (void)ctx;
-    const char *p = arg_str(args, "path", ".");
+/* 列一个目录。单列和批量列共用这一份。 */
+static char *列目录_单个(const Config *cfg, const char *p) {
     char err[512] = {0};
     char *path = safe_path(cfg, p, err, sizeof(err));
     if (!path) return str_dup(err);
@@ -400,14 +422,35 @@ static char *工具_列目录(const Config *cfg, cJSON *args, void *ctx) {
     return sb_take(&out);
 }
 
-static char *工具_搜内容(const Config *cfg, cJSON *args, void *ctx) {
+static char *工具_列目录(const Config *cfg, cJSON *args, void *ctx) {
     (void)ctx;
-    const char *keyword = arg_str(args, "keyword", "");
-    if (!*keyword) return str_dup("请给出 keyword");
+    cJSON *paths = args ? cJSON_GetObjectItemCaseSensitive(args, "paths") : NULL;
+    if (!cJSON_IsArray(paths))
+        return 列目录_单个(cfg, arg_str(args, "path", "."));
 
-    int limit = arg_int(args, "limit", 60);
+    StrBuf out;
+    sb_init(&out);
+    int 数 = 0;
+    cJSON *it = NULL;
+    cJSON_ArrayForEach(it, paths) {
+        if (!cJSON_IsString(it) || !it->valuestring || !*it->valuestring) continue;
+        数++;
+        char *r = 列目录_单个(cfg, it->valuestring);
+        sb_printf(&out, "=== %s ===\n", it->valuestring);
+        sb_append(&out, r ? r : "");
+        if (r && *r && r[strlen(r) - 1] != '\n') sb_append_char(&out, '\n');
+        free(r);
+    }
+    if (数 == 0) { sb_free(&out); return str_dup("paths 里没有可用的路径"); }
+    return sb_take(&out);
+}
+
+/* 搜一个关键词。单搜和批量搜共用这一份。 */
+static char *搜内容_单个(const Config *cfg, const char *keyword, int limit, const char *p) {
+    if (!keyword || !*keyword) return str_dup("请给出 keyword");
+
     char err[512] = {0};
-    char *start = safe_path(cfg, arg_str(args, "path", "."), err, sizeof(err));
+    char *start = safe_path(cfg, p, err, sizeof(err));
     if (!start) return str_dup(err);
 
     /* 用 grep 递归搜，简单可靠；参数要转义，关键词里可能有引号 */
@@ -454,6 +497,31 @@ static char *工具_搜内容(const Config *cfg, cJSON *args, void *ctx) {
         sb_printf(&sb, "没找到「%s」", keyword);
         return sb_take(&sb);
     }
+    return sb_take(&out);
+}
+
+static char *工具_搜内容(const Config *cfg, cJSON *args, void *ctx) {
+    (void)ctx;
+    int limit = arg_int(args, "limit", 60);
+    const char *p = arg_str(args, "path", ".");
+    cJSON *kws = args ? cJSON_GetObjectItemCaseSensitive(args, "keywords") : NULL;
+    if (!cJSON_IsArray(kws))
+        return 搜内容_单个(cfg, arg_str(args, "keyword", ""), limit, p);
+
+    StrBuf out;
+    sb_init(&out);
+    int 数 = 0;
+    cJSON *it = NULL;
+    cJSON_ArrayForEach(it, kws) {
+        if (!cJSON_IsString(it) || !it->valuestring || !*it->valuestring) continue;
+        数++;
+        char *r = 搜内容_单个(cfg, it->valuestring, limit, p);
+        sb_printf(&out, "=== %s ===\n", it->valuestring);
+        sb_append(&out, r ? r : "");
+        if (r && *r && r[strlen(r) - 1] != '\n') sb_append_char(&out, '\n');
+        free(r);
+    }
+    if (数 == 0) { sb_free(&out); return str_dup("keywords 里没有可用的关键词"); }
     return sb_take(&out);
 }
 
@@ -1000,6 +1068,23 @@ int 点名路径写入(const char *s) {
     return 命中;
 }
 
+/* 9.1.21（批 4-3）：命令里有 sed/awk/python 这类「看起来像只读的读法」又点了
+ * 保护路径，而整条命令并不是纯字面量只读 → 算绕闸，直接拦。原内联版搬出来。 */
+static int 读法绕闸(const char *cmd) {
+    if (!含保护标记(cmd)) return 0;
+    const char *guarded[] = {"sed", "awk", "find", "sort", "uniq", "cut", "python", "python3", "xargs", NULL};
+    for (int i = 0; guarded[i]; i++) {
+        size_t n = strlen(guarded[i]);
+        for (const char *p = cmd; (p = strstr(p, guarded[i])) != NULL; p += n) {
+            if ((p == cmd || strchr(" /\t\n;&|'\"", p[-1])) &&
+                (!p[n] || strchr(" \t\n;'\"", p[n])) && !literal_inspection(cmd)) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 static int kernel_lock_hit_原样(const char *cmd) {
     if (!cmd || !*cmd) return 0;
     if (getenv("MXY_KERNEL_UNLOCK")) return 0;
@@ -1007,18 +1092,7 @@ static int kernel_lock_hit_原样(const char *cmd) {
     char *bare = 去引号副本(cmd);
     /* Inspection of protected paths is limited to literal read-only forms,
      * including when the file name itself was quoted in the command. */
-    if (含保护标记(cmd)) {
-        const char *guarded[] = {"sed", "awk", "find", "sort", "uniq", "cut", "python", "python3", "xargs", NULL};
-        for (int i = 0; guarded[i]; i++) {
-            size_t n = strlen(guarded[i]);
-            for (const char *p = cmd; (p = strstr(p, guarded[i])) != NULL; p += n) {
-                if ((p == cmd || strchr(" /\t\n;&|'\"", p[-1])) &&
-                    (!p[n] || strchr(" \t\n;'\"", p[n])) && !literal_inspection(cmd)) {
-                    free(bare); return 1;
-                }
-            }
-        }
-    }
+    if (读法绕闸(cmd)) { free(bare); return 1; }
     int 碰 = 含保护标记(bare);
     if (!碰) { free(bare); return 0; }
 
@@ -1667,8 +1741,8 @@ static char *工具_看图(const Config *cfg, cJSON *args, void *ctx) {
 
 const Tool g_tools[] = {
     /* ---------- 核心：文件（5 个，常驻） ---------- */
-    {"读文件", "读工作区内的文本文件，返回带行号内容。要读多个文件就一次发完所有调用。",
-     "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}",
+    {"读文件", "读工作区内的文本文件，返回带行号内容。要读多个文件就传 paths 数组一次拿回（每段前有 === 路径 === 分隔）；传 path 是单个。",
+     "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}",
      0, 工具_读文件},
 
     {"写文件", "写文件，存在就覆盖，目录自动建。多个互不依赖的调用一次全发，别一个一个来。",
@@ -1679,12 +1753,12 @@ const Tool g_tools[] = {
      "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old\":{\"type\":\"string\",\"description\":\"要替换的原文\"},\"new\":{\"type\":\"string\"},\"all\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"old\",\"new\"]}",
      1, 工具_改文件},
 
-    {"列目录", "列一个目录下的文件和子目录。要看多个目录就一次发完所有调用。",
-     "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}",
+    {"列目录", "列一个目录下的文件和子目录。要看多个目录就传 paths 数组一次拿回；传 path 是单个。",
+     "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}",
      0, 工具_列目录},
 
-    {"搜内容", "在工作区里搜包含关键词的行。想搜几个关键词就一次发完所有调用。",
-     "{\"type\":\"object\",\"properties\":{\"keyword\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"keyword\"]}",
+    {"搜内容", "在工作区里搜包含关键词的行。想搜几个关键词就传 keywords 数组一次拿回（每段前有 === 关键词 === 分隔）；传 keyword 是单个。",
+     "{\"type\":\"object\",\"properties\":{\"keyword\":{\"type\":\"string\"},\"keywords\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}",
      0, 工具_搜内容},
 
     /* ---------- 核心：执行（3 个，常驻） ---------- */
