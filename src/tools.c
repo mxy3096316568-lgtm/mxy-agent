@@ -965,7 +965,8 @@ static int 含点名前缀(const char *s) {
     return 0;
 }
 
-int 点名路径写入(const char *s) {
+/* 9.1.17（D-06）：真正的判定；外层 点名路径写入() 先过一遍 命令规范化() */
+static int 点名路径写入_原样(const char *s) {
     if (!s || !*s) return 0;
     if (!含点名前缀(s)) return 0;
     if (command_is_readonly(s)) return 0;
@@ -990,7 +991,16 @@ int 点名路径写入(const char *s) {
     return 命中;
 }
 
-int kernel_lock_hit(const char *cmd) {
+/* 9.1.17（D-06）：入口先规范化，省得「重定向多打两个空格」「$IFS 拆参数」这类漏网 */
+int 点名路径写入(const char *s) {
+    if (!s || !*s) return 0;
+    char *命 = 命令规范化(s);
+    int 命中 = 点名路径写入_原样(命 ? 命 : s);
+    free(命);
+    return 命中;
+}
+
+static int kernel_lock_hit_原样(const char *cmd) {
     if (!cmd || !*cmd) return 0;
     if (getenv("MXY_KERNEL_UNLOCK")) return 0;
 
@@ -1036,6 +1046,16 @@ int kernel_lock_hit(const char *cmd) {
     }
     free(copy);
     free(bare);
+    return 命中;
+}
+
+/* 9.1.17（D-06）：入口先规范化，双空格 / $IFS 拆出来的参数都归一 */
+int kernel_lock_hit(const char *cmd) {
+    if (!cmd || !*cmd) return 0;
+    if (getenv("MXY_KERNEL_UNLOCK")) return 0;
+    char *命 = 命令规范化(cmd);
+    int 命中 = kernel_lock_hit_原样(命 ? 命 : cmd);
+    free(命);
     return 命中;
 }
 

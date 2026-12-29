@@ -590,17 +590,25 @@ static int read_trusted(Config *c, int require_file) {
 
 int config_is_dangerous(const Config *c, const char *command) {
     if (!command) return 0;
-    /* 文件头写的是「不区分大小写」，以前用 strstr 其实区分 —— 改成 strcasestr */
+    /*
+     * 9.1.17（D-06）：先规范化再比 —— `rm  -rf`、`r''m -rf`、`$IFS` 拆出来的
+     * 空格都算同一个意思。以前各写各的 strstr，多一个空格就漏。
+     * 文件头写的是「不区分大小写」，以前用 strstr 其实区分 —— 改成 strcasestr。
+     */
+    char *命 = 命令规范化(command);
+    const char *q = 命 ? 命 : command;
+    int 命中 = 0;
     if (c->dangerous) {
         for (int i = 0; i < c->dangerous_count; i++) {
-            if (strcasestr(command, c->dangerous[i])) return 1;
+            if (strcasestr(q, c->dangerous[i])) { 命中 = 1; break; }
         }
     } else {
         for (int i = 0; i < DANGER_FALLBACK_COUNT; i++) {
-            if (strcasestr(command, 兜底危险命令[i])) return 1;
+            if (strcasestr(q, 兜底危险命令[i])) { 命中 = 1; break; }
         }
     }
-    return 0;
+    free(命);
+    return 命中;
 }
 
 int config_is_trusted(const Config *c, const char *command) {

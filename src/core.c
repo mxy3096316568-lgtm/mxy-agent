@@ -33,6 +33,7 @@
 #include <unistd.h>
 #include <sys/wait.h>
 #include <signal.h>
+#include <fnmatch.h>
 
 
 static int 预算tokens(const Config *c);
@@ -999,7 +1000,9 @@ char *build_system_prompt(Config *cfg, Session *s) {
  * 防注入（9.0.5）
  * 模型分不清「资料」和「指令」，所以硬拒放在内核里：不看 AUTO_ALLOW，
  * 命中就直接拒绝，不弹框、不等确认。
- * 逃生门：进程环境里有 MXY_KERNEL_UNLOCK，或命令里带 MXY_KERNEL_UNLOCK=1。
+ * 逃生门只有一道：进程环境里有 MXY_KERNEL_UNLOCK（模型写不进自己进程的环境）。
+ * 9.1.17（D-01）删掉了「命令文本里带 MXY_KERNEL_UNLOCK=1 就整条放行」——
+ * 那句等于让模型自己给自己开门，凭据区、危险命令、改规则三段一起跳。
  * ============================================================ */
 
 static void 写审计日志(const char *name, const char *详情, const char *结果) {
@@ -1044,19 +1047,206 @@ static void 写审计日志(const char *name, const char *详情, const char *�
     sb_free(&sb);
 }
 
+/* ============================================================
+ * 凭据区判定（9.1.17，D-02）：真实路径 + 前缀白名单
+ *
+ * 老实现是 15 个字符串逐个 strstr：`echo .ssh` 这种无辜的串也拦（太紧），
+ * 而 `/sdcard/MXY/../.aliyunoss`、`~/.aliyun*`、`.aliyu`+"noss" 照样过（太松）。
+ * 现在分四步：
+ *   1. 先把串切成词，每个词当一个路径看
+ *   2. ~ / $HOME 展开成绝对路径；存在就走 realpath，不存在就手工折叠 .. 与多斜杠
+ *   3. 按「路径段」比白名单（整段相等，不是子串）
+ *   4. 段里有通配符（* ? [）就跟白名单名跑 fnmatch
+ * 走不到路径的词（比如 API_KEY、sk-sp- 这类「值本身」），才用关键字表。
+ * ============================================================ */
+
+/* 凭据区白名单：整段相等才算命中，或按路径前缀比 */
+static const char *凭据段名[] = {
+    ".aliyunoss", ".123pan", ".jianguoyun", ".mxy-secrets",
+    ".netrc", ".git-credentials", "hosts.yml",
+    ".ssh", ".gnupg", ".config/gh",
+    NULL
+};
+
+/* 整条路径前缀（以 / 结尾的目录或精确文件） */
+static const char *凭据路径前缀[] = {
+    "/配置/config.txt",      /* 相对工作区拼出来的绝对路径，见下面拼法 */
+    NULL
+};
+
+/* 出现即算命中：这些不是文件名，是「值」 */
+static const char *凭据关键字[] = {
+    "API_KEY", "sk-sp-", "oauth_token", "DAV_PASS", "DAV_USER", NULL
+};
+
+/* 手工折叠：去掉 ./ 、多斜杠、a/../ 。返回新分配 */
+static char *路径化简(const char *in) {
+    if (!in) return NULL;
+    StrBuf sb;
+    sb_init(&sb);
+    const char *p = in;
+    int 绝对 = (*p == '/');
+    if (绝对) { sb_append_char(&sb, '/'); p++; }
+    while (*p) {
+        while (*p == '/') p++;
+        const char *t = p;
+        while (*p && *p != '/') p++;
+        size_t n = (size_t)(p - t);
+        if (n == 0) break;
+        if (n == 1 && t[0] == '.') continue;
+        if (n == 2 && t[0] == '.' && t[1] == '.') {
+            /* 回退一段，不许退过根 */
+            if (sb.len > (size_t)(绝对 ? 1 : 0)) {
+                while (sb.len > (size_t)(绝对 ? 1 : 0) && sb.data[sb.len-1] == '/') sb.len--;
+                while (sb.len > (size_t)(绝对 ? 1 : 0) && sb.data[sb.len-1] != '/') sb.len--;
+                if (sb.len > (size_t)(绝对 ? 1 : 0)) sb.len--;
+                sb.data[sb.len] = '\0';
+            }
+            continue;
+        }
+        if (sb.len > (size_t)(绝对 ? 1 : 0) && sb.data[sb.len-1] != '/') sb_append_char(&sb, '/');
+        sb_append_len(&sb, t, n);
+    }
+    if (sb.len == 0) sb_append(&sb, 绝对 ? "/" : ".");
+    return sb_take(&sb);
+}
+
+/* ~ / $HOME / $WORKSPACE 展开，再化简；存在则用 realpath */
+static char *展开成真实路径(const char *词) {
+    if (!词 || !*词) return NULL;
+    char *展 = NULL;
+    const char *home = 家目录();
+    if (!strcmp(词, "~") || !strncmp(词, "~/", 2)) {
+        if (!home) return NULL;
+        char *rest = str_dup(词[0] == '~' && 词[1] == '/' ? 词 + 2 : "");
+        char *h = str_dup(home);
+        StrBuf sb;
+        sb_init(&sb);
+        sb_append(&sb, h);
+        if (rest && *rest) { sb_append_char(&sb, '/'); sb_append(&sb, rest); }
+        free(h); free(rest);
+        char *r = 路径化简(sb.data ? sb.data : "");
+        sb_free(&sb);
+        展 = r;
+    } else if (!strncmp(词, "$HOME", 5) || !strncmp(词, "${HOME}", 7)) {
+        if (!home) return NULL;
+        const char *rest = 词[1] == '{' ? 词 + 7 : 词 + 5;
+        StrBuf sb;
+        sb_init(&sb);
+        sb_append(&sb, home);
+        if (*rest == '/') sb_append(&sb, rest);
+        char *r = 路径化简(sb.data ? sb.data : "");
+        sb_free(&sb);
+        展 = r;
+    } else {
+        展 = 路径化简(词);
+    }
+    if (!展) return NULL;
+    if (strpbrk(展, "*?[")) return 展;         /* 通配符没法 realpath，留着判 fnmatch */
+    char real[PATH_MAX];
+    if (realpath(展, real) && *real) {
+        free(展);
+        return str_dup(real);
+    }
+    return 展;
+}
+
+/* 一个路径段（不含 /）命中白名单？返回 2=精确 1=通配 0=不命中 */
+static int 段命中(const char *s, size_t n) {
+    if (s == NULL || n == 0 || n > 120) return 0;
+    char *段 = str_dup_n(s, n);          /* 不用固定栈数组，基线 char x[N] 不涨 */
+    if (!段) return 0;
+    int 通配 = strpbrk(段, "*?[") != NULL;
+    int 结果 = 0;
+    for (int i = 0; 凭据段名[i]; i++) {
+        if (通配) {
+            if (fnmatch(段, 凭据段名[i], 0) == 0) { 结果 = 1; break; }
+        } else if (!strcasecmp(段, 凭据段名[i])) {
+            结果 = 2; break;
+        }
+    }
+    free(段);
+    return 结果;
+}
+
+/* 绝对路径按白名单判：任一段命中，或整条路径落在某个前缀下面 */
+static int 路径命中(const char *绝对) {
+    if (!绝对 || !*绝对) return 0;
+    /* 段比对 */
+    const char *p = 绝对;
+    while (*p) {
+        while (*p == '/') p++;
+        const char *t = p;
+        while (*p && *p != '/') p++;
+        size_t n = (size_t)(p - t);
+        if (n && 段命中(t, n)) return 1;
+    }
+    /* 工作区里的 配置/config.txt 之类：拼上当前工作区再比一次 */
+    char 尾[MAX_PATH_LEN];
+    size_t len = strlen(绝对);
+    if (len < sizeof(尾)) {
+        memcpy(尾, 绝对, len + 1);
+        for (int i = 0; 凭据路径前缀[i]; i++) {
+            size_t n = strlen(凭据路径前缀[i]);
+            if (len >= n && !strcmp(尾 + len - n, 凭据路径前缀[i])) return 1;
+        }
+    }
+    return 0;
+}
+
+/* 这个词看着像路径吗（含 / 或 . 或 ~ 或 $ 开头） */
+static int 像路径(const char *w) {
+    if (!w || !*w) return 0;
+    if (w[0] == '~' || w[0] == '$' || w[0] == '/') return 1;
+    if (strchr(w, '/') || strchr(w, '.')) return 1;
+    return 0;
+}
+
 /* 凭据区：模型侧一律不可读、不可写 */
 static int 密钥路径(const char *s) {
     if (!s || !*s) return 0;
-    static const char *表[] = {
-        ".aliyunoss", ".123pan", ".jianguoyun", ".mxy-secrets",
-        ".config/gh", "hosts.yml", ".ssh/", ".netrc", ".git-credentials",
-        "配置/config.txt", "API_KEY", "sk-sp-", "oauth_token",
-        "DAV_PASS", "DAV_USER",
-    };
-    for (int i = 0; i < (int)(sizeof(表) / sizeof(表[0])); i++)
-        if (strstr(s, 表[i])) return 1;
-    return 0;
+    /* 1) 关键字（值本身，不是路径） */
+    for (int i = 0; 凭据关键字[i]; i++)
+        if (strstr(s, 凭据关键字[i])) return 1;
+
+    /* 2) 切成词，逐个当路径看 */
+    char *copy = str_dup(s);
+    if (!copy) return 0;
+    int 命中 = 0;
+    char *save = NULL;
+    for (char *w = strtok_r(copy, " \t\r\n;|&<>()'\"`", &save); w;
+         w = strtok_r(NULL, " \t\r\n;|&<>()'\"`", &save)) {
+        if (!*w) continue;
+        if (!像路径(w)) {
+            /* 光一个文件名也可能命中（比如 "hosts.yml"、".netrc"） */
+            size_t n = strlen(w);
+            if (段命中(w, n)) { 命中 = 1; break; }
+            /* 拆串：a=".aliyu"; b="noss" 之类拼出来的，用关键字表兜底 */
+            continue;
+        }
+        char *真 = 展开成真实路径(w);
+        if (真 && 路径命中(真)) { free(真); 命中 = 1; break; }
+        free(真);
+    }
+    /* 3) 通配符散落写法：~/.aliyun* 这类被引号连着的情况，上面分词已经覆盖；
+       这里再兜一层——整串里只要出现「凭据段名 + 通配符」就连坐 */
+    if (!命中 && strpbrk(s, "*?[")) {
+        for (int i = 0; 凭据段名[i]; i++) {
+            const char *q = s;
+            while ((q = strstr(q, 凭据段名[i])) != NULL) {
+                /* 前后紧邻通配符 → 判命中 */
+                const char *前 = q - 1, *后 = q + strlen(凭据段名[i]);
+                if ((q > s && (*前 == '*' || *前 == '?' || *前 == '[')) ||
+                    *后 == '*' || *后 == '?' || *后 == '[') { 命中 = 1; break; }
+                q += strlen(凭据段名[i]);
+            }
+            if (命中) break;
+        }
+    }
+    free(copy);
+    return 命中;
 }
+
 
 /* 捏着我脑子的文件：改它们得用户本回合亲口点名 */
 static int 需用户点名(const char *p) {
@@ -1069,15 +1259,21 @@ static int 需用户点名(const char *p) {
     return 0;
 }
 
-/* 危险清单之外再补几条「一条命令干完一整个外部脚本」的写法 */
+/* 危险清单之外再补几条「一条命令干完一整个外部脚本」的写法
+ * 9.1.17（D-06）：先过 命令规范化() 再比 —— `|  sh`（双空格）、`|$IFS sh`、
+ * `|\nsh` 都压成同一串「| sh」。 */
 static int 额外危险命令(const char *cmd) {
     if (!cmd) return 0;
     static const char *表[] = {
         "| sh", "| bash", "|sh", "|bash", "eval $(", "base64 -d", "| sudo", "/dev/tcp/",
     };
+    char *命 = 命令规范化(cmd);
+    const char *q = 命 ? 命 : cmd;
+    int 命中 = 0;
     for (int i = 0; i < (int)(sizeof(表) / sizeof(表[0])); i++)
-        if (strstr(cmd, 表[i])) return 1;
-    return 0;
+        if (strstr(q, 表[i])) { 命中 = 1; break; }
+    free(命);
+    return 命中;
 }
 
 /* 9.1.5：命令/代码里点到的那个文件名，用户本回合亲口说过就放行 */
@@ -1129,7 +1325,6 @@ static char *防注入分派(Session *s, const char *name, cJSON *args) {
 
     if (!strcmp(name, "执行命令")) {
         const char *cmd = arg_str(args, "command", "");
-        if (strstr(cmd, "MXY_KERNEL_UNLOCK=1")) return NULL;   /* 人工逃生门 */
         if (密钥路径(cmd))
             return str_dup("防注入硬拒：这条命令碰了凭据区，内核不让跑。真要读，请用户自己动手。");
         if (config_is_dangerous(cfg, cmd) || 额外危险命令(cmd))
