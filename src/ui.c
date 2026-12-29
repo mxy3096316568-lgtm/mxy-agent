@@ -3331,24 +3331,159 @@ static int 选会话按键(TUI *t, const char *ch, int n) {
     return 0;
 }
 
+/* ESC 单按（三态）：取消待发 / 退出数据视图 / 中断请求。
+ * 从 转义序列按键 拆出来的，逻辑一字未改。 */
+static void 转义序列按键_ESC(TUI *t) {
+    /* 正在等自动发送：ESC 只取消等待，内容还在输入框里 */
+    if (t->待发至 > 0) {
+        t->待发至 = 0;
+        snprintf(t->state, sizeof(t->state), "已取消自动发送，内容还在输入框");
+        重绘(t);
+        return;
+    }
+    /* 正在数据视图：ESC 只返回对话，不打断请求 */
+    if (t->看日志) {
+        t->看日志 = 0;
+        重绘(t);
+        return;
+    }
+    g_llm_abort = 1;
+    snprintf(t->state, sizeof(t->state), "已中断");
+    重绘(t);
+    return;
+}
+
+/* 括号粘贴：ESC[200~ …… ESC[201~ 之间的字节全当正文，回车只算换行。
+ * 从 转义序列按键 拆出来的，逻辑一字未改。 */
+static void 转义序列按键_粘贴(TUI *t) {
+    int 越界 = 0;
+    for (;;) {
+        unsigned char c = 0;
+        ssize_t r;
+        do { r = read(STDIN_FILENO, &c, 1); } while (r < 0 && errno == EINTR);
+        if (r <= 0) break;
+        if (c == 0x1b) {
+            /* 可能是结束标记 ESC[201~ */
+            unsigned char tail[5];
+            int m = 0;
+            while (m < 5) {
+                fd_set fds;
+                struct timeval tv = {0, 20000};
+                FD_ZERO(&fds);
+                FD_SET(STDIN_FILENO, &fds);
+                if (select(STDIN_FILENO + 1, &fds, NULL, NULL, &tv) <= 0) break;
+                if (read(STDIN_FILENO, &tail[m], 1) != 1) break;
+                m++;
+            }
+            if (m == 5 && tail[0] == '[' && !strncmp((char *)tail + 1, "201~", 4)) break;
+            /* 不是结束符：把 ESC 和后续字节当正文 */
+            追加输入(t, " ", 1);
+            for (int i = 0; i < m; i++) 追加输入(t, (char *)&tail[i], 1);
+            continue;
+        }
+        if (c == '\r' || c == '\n') {
+            /* CRLF 只算一个换行，别变成空两行 */
+            static int 上个是回车 = 0;
+            if (c == '\n' && 上个是回车) { 上个是回车 = 0; continue; }
+            上个是回车 = (c == '\r');
+            追加输入(t, "\n", 1);
+            continue;
+        }
+        if (c == '\t') { 追加输入(t, "\t", 1); continue; }
+        if (c < 0x20) continue;
+        {
+            /* 9.1.5：粘贴也按字符攒够再入缓冲，不留半截汉字 */
+            char 一个[8] = {0};
+            if (c < 0x80) { 拼字复位(); 一个[0] = (char)c; 一个[1] = '\0'; }
+            else if (拼utf8(c, 一个) <= 0) continue;
+            追加输入(t, 一个, strlen(一个));
+        }
+        if (t->input_len >= (int)sizeof(t->input) - 2) { 越界 = 1; break; }
+    }
+    snprintf(t->state, sizeof(t->state), "%s",
+             越界 ? "粘贴内容太长，已截到 8K" : t->theme.就绪文案);
+    重绘(t);
+    return;
+}
+
+/* 光标：ESC[D=← / ESC[C=→。认了返回 1，不是光标键返回 0。
+ * 从 转义序列按键 拆出来的，逻辑一字未改。 */
+static int 转义序列按键_光标(TUI *t, const char *k) {
+    if (!strcmp(k, "D")) {
+        if (t->input_pos > 0) t->input_pos = 前一字符起(t, t->input_pos);
+        重绘输入(t);
+        return 1;
+    }
+    if (!strcmp(k, "C")) {
+        if (t->input_pos < t->input_len) t->input_pos = 后一字符末(t, t->input_pos);
+        重绘输入(t);
+        return 1;
+    }
+    return 0;
+}
+
+/* 滚动：↑↓ PgUp PgDn Home End；看日志时滚日志，否则滚对话区。
+ * 认了返回 1，不认识返回 0。从 转义序列按键 拆出来的，逻辑一字未改。 */
+static int 转义序列按键_滚动(TUI *t, const char *k) {
+    int 页 = t->chat_h > 1 ? t->chat_h - 1 : 1;
+
+    /* 9.1.9：↑↓ 只滚对话，不再调输入历史（Termux 在 alt screen 里
+       手指一抹就是几十个 ESC[A，会把以前说过的话灌进输入框再发出去）。
+       调历史改到 Ctrl+P / Ctrl+N。 */
+    if (!strcmp(k, "A")) {
+        if (t->看日志) {
+            t->日志滚动++;
+            if (t->日志滚动 > t->日志行数) t->日志滚动 = t->日志行数;
+        } else if (t->scroll < t->line_count) t->scroll++;
+        重绘(t);
+        return 1;
+    }
+    if (!strcmp(k, "B")) {
+        if (t->看日志) {
+            t->日志滚动--;
+            if (t->日志滚动 < 0) t->日志滚动 = 0;
+        } else if (t->scroll > 0) t->scroll--;
+        重绘(t);
+        return 1;
+    }
+    if (!strcmp(k, "5~")) {
+        if (t->看日志) {
+            t->日志滚动 += 页;
+            if (t->日志滚动 > t->日志行数) t->日志滚动 = t->日志行数;
+        } else {
+            t->scroll += 页;
+            if (t->scroll > t->line_count) t->scroll = t->line_count;
+        }
+        重绘(t);
+        return 1;
+    }
+    if (!strcmp(k, "6~")) {
+        if (t->看日志) {
+            t->日志滚动 -= 页;
+            if (t->日志滚动 < 0) t->日志滚动 = 0;
+        } else {
+            t->scroll -= 页;
+            if (t->scroll < 0) t->scroll = 0;
+        }
+        重绘(t);
+        return 1;
+    }
+    if (!strcmp(k, "H")) {
+        t->scroll = t->line_count;
+        重绘(t);
+        return 1;
+    }
+    if (!strcmp(k, "F")) {
+        t->scroll = 0;
+        重绘(t);
+        return 1;
+    }
+    return 0;
+}
+
 static int 转义序列按键(TUI *t, const char *ch, int n) {
     if (n == 1 && ch[0] == 0x1b) {
-        /* 正在等自动发送：ESC 只取消等待，内容还在输入框里 */
-        if (t->待发至 > 0) {
-            t->待发至 = 0;
-            snprintf(t->state, sizeof(t->state), "已取消自动发送，内容还在输入框");
-            重绘(t);
-            return 0;
-        }
-        /* 正在数据视图：ESC 只返回对话，不打断请求 */
-        if (t->看日志) {
-            t->看日志 = 0;
-            重绘(t);
-            return 0;
-        }
-        g_llm_abort = 1;
-        snprintf(t->state, sizeof(t->state), "已中断");
-        重绘(t);
+        转义序列按键_ESC(t);
         return 0;
     }
 
@@ -3358,112 +3493,20 @@ static int 转义序列按键(TUI *t, const char *ch, int n) {
      * 这样粘一大段带换行的文字就是“一次输入一条消息”。
      */
     if (n >= 6 && ch[0] == 0x1b && ch[1] == '[' && !strncmp(ch + 2, "200~", 4)) {
-        int 越界 = 0;
-        for (;;) {
-            unsigned char c = 0;
-            ssize_t r;
-            do { r = read(STDIN_FILENO, &c, 1); } while (r < 0 && errno == EINTR);
-            if (r <= 0) break;
-            if (c == 0x1b) {
-                /* 可能是结束标记 ESC[201~ */
-                unsigned char tail[5];
-                int m = 0;
-                while (m < 5) {
-                    fd_set fds;
-                    struct timeval tv = {0, 20000};
-                    FD_ZERO(&fds);
-                    FD_SET(STDIN_FILENO, &fds);
-                    if (select(STDIN_FILENO + 1, &fds, NULL, NULL, &tv) <= 0) break;
-                    if (read(STDIN_FILENO, &tail[m], 1) != 1) break;
-                    m++;
-                }
-                if (m == 5 && tail[0] == '[' && !strncmp((char *)tail + 1, "201~", 4)) break;
-                /* 不是结束符：把 ESC 和后续字节当正文 */
-                追加输入(t, " ", 1);
-                for (int i = 0; i < m; i++) 追加输入(t, (char *)&tail[i], 1);
-                continue;
-            }
-            if (c == '\r' || c == '\n') {
-                /* CRLF 只算一个换行，别变成空两行 */
-                static int 上个是回车 = 0;
-                if (c == '\n' && 上个是回车) { 上个是回车 = 0; continue; }
-                上个是回车 = (c == '\r');
-                追加输入(t, "\n", 1);
-                continue;
-            }
-            if (c == '\t') { 追加输入(t, "\t", 1); continue; }
-            if (c < 0x20) continue;
-            {
-                /* 9.1.5：粘贴也按字符攒够再入缓冲，不留半截汉字 */
-                char 一个[8] = {0};
-                if (c < 0x80) { 拼字复位(); 一个[0] = (char)c; 一个[1] = '\0'; }
-                else if (拼utf8(c, 一个) <= 0) continue;
-                追加输入(t, 一个, strlen(一个));
-            }
-            if (t->input_len >= (int)sizeof(t->input) - 2) { 越界 = 1; break; }
-        }
-        snprintf(t->state, sizeof(t->state), "%s",
-                 越界 ? "粘贴内容太长，已截到 8K" : t->theme.就绪文案);
-        重绘(t);
+        转义序列按键_粘贴(t);
         return 0;
     }
 
     if (n >= 3 && ch[0] == 0x1b && ch[1] == '[') {
         const char *k = ch + 2;
         /* 9.1.6 光标：ESC[D=← / ESC[C=→ */
-        if (!strcmp(k, "D")) {
-            if (t->input_pos > 0) t->input_pos = 前一字符起(t, t->input_pos);
-            重绘输入(t);
-            return 0;
-        } else if (!strcmp(k, "C")) {
-            if (t->input_pos < t->input_len) t->input_pos = 后一字符末(t, t->input_pos);
-            重绘输入(t);
-            return 0;
-        }
-        if (!strcmp(k, "A")) {
-            /* 9.1.9：↑↓ 只滚对话，不再调输入历史（Termux 在 alt screen 里
-               手指一抹就是几十个 ESC[A，会把以前说过的话灌进输入框再发出去）。
-               调历史改到 Ctrl+P / Ctrl+N。 */
-            if (t->看日志) {
-                t->日志滚动++;
-                if (t->日志滚动 > t->日志行数) t->日志滚动 = t->日志行数;
-            } else if (t->scroll < t->line_count) t->scroll++;
-            重绘(t);
-        } else if (!strcmp(k, "B")) {
-            if (t->看日志) {
-                t->日志滚动--;
-                if (t->日志滚动 < 0) t->日志滚动 = 0;
-            } else if (t->scroll > 0) t->scroll--;
-            重绘(t);
-        } else if (!strcmp(k, "5~")) {
-            if (t->看日志) {
-                t->日志滚动 += t->chat_h > 1 ? t->chat_h - 1 : 1;
-                if (t->日志滚动 > t->日志行数) t->日志滚动 = t->日志行数;
-            } else {
-                t->scroll += t->chat_h > 1 ? t->chat_h - 1 : 1;
-                if (t->scroll > t->line_count) t->scroll = t->line_count;
-            }
-            重绘(t);
-        } else if (!strcmp(k, "6~")) {
-            if (t->看日志) {
-                t->日志滚动 -= t->chat_h > 1 ? t->chat_h - 1 : 1;
-                if (t->日志滚动 < 0) t->日志滚动 = 0;
-            } else {
-                t->scroll -= t->chat_h > 1 ? t->chat_h - 1 : 1;
-                if (t->scroll < 0) t->scroll = 0;
-            }
-            重绘(t);
-        } else if (!strcmp(k, "H")) {
-            t->scroll = t->line_count;
-            重绘(t);
-        } else if (!strcmp(k, "F")) {
-            t->scroll = 0;
-            重绘(t);
-        }
+        if (转义序列按键_光标(t, k)) return 0;
+        if (转义序列按键_滚动(t, k)) return 0;
         return 0;
     }
     return -1;
 }
+
 
 static int 行编辑按键(TUI *t, const char *ch, int n) {
     /* 9.1.9：Ctrl+P / Ctrl+N 调输入历史（readline 传统键位），替掉原来的 ↑↓ */
