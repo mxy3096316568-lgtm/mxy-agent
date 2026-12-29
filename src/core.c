@@ -69,11 +69,69 @@ static int g_readonly = 0;
 void core_set_readonly(int on) { g_readonly = on ? 1 : 0; }
 int  core_readonly(void) { return g_readonly; }
 
+/* ============================================================
+ * 工具特性表（9.1.14）
+ *
+ * 以前同一个工具名在 5 个地方各分一次叉：只读白名单、防注入闸、
+ * 确认闸、确认类型、execute_tool 特殊派发 —— 加一个工具要改 5 处。
+ * 现在集中成这一张表，四处判定都改成查表；表里每行的取值逐字照抄
+ * 改前那些 if/else 分支，不增不减。
+ * 表里没有的名字按最保守走：不在只读白名单、不跳确认。
+ * ============================================================ */
+typedef enum {
+    确认_通用 = 0,      /* 落到函数尾部：side_effect 要问，其余也问 */
+    确认_不用问,        /* 只读类 / 工具包管理 */
+    确认_按技能动作,    /* 管理技能：list 不问，别的问 */
+    确认_按手机动作,    /* 手机：notify / clipboard_get / battery 不问 */
+    确认_按命令,        /* 执行命令：看 SHELL_CONFIRM 与是否纯只读 */
+    确认_按文件开关,    /* 写文件 / 改文件：看 TOOL_CONFIRM */
+} 确认类别;
+
+typedef enum {
+    派发_普通 = 0,
+    派发_工具包管理,
+    派发_上下文管理,
+} 派发类别;
+
+typedef struct {
+    const char *name;
+    int      只读;      /* 1 = 只读模式下允许 */
+    int      防注入;    /* 1 = 防注入闸要按名字分派 */
+    确认类别  确认;
+    派发类别  派发;
+} 工具特性;
+
+static const 工具特性 g_工具特性[] = {
+    /*  名字          只读 防注入  确认            派发 */
+    { "读文件",       1,   1,   确认_不用问,     派发_普通 },
+    { "写文件",       0,   1,   确认_按文件开关, 派发_普通 },
+    { "改文件",       0,   1,   确认_按文件开关, 派发_普通 },
+    { "列目录",       1,   1,   确认_不用问,     派发_普通 },
+    { "搜内容",       1,   1,   确认_不用问,     派发_普通 },
+    { "执行命令",     1,   1,   确认_按命令,     派发_普通 },
+    { "跑Python",     0,   1,   确认_通用,       派发_普通 },
+    { "取网页",       1,   0,   确认_通用,       派发_普通 },
+    { "手机",         0,   0,   确认_按手机动作, 派发_普通 },
+    { "管理技能",     0,   0,   确认_按技能动作, 派发_普通 },
+    { "管理工具包",   0,   0,   确认_不用问,     派发_工具包管理 },
+    { "取工具",       0,   0,   确认_通用,       派发_普通 },
+    { "调用工具",     0,   0,   确认_通用,       派发_普通 },
+    { "自动化",       0,   0,   确认_通用,       派发_普通 },
+    { "上下文管理",   0,   0,   确认_通用,       派发_上下文管理 },
+    { "看图",         1,   1,   确认_通用,       派发_普通 },
+};
+
+static const 工具特性 *工具特性查(const char *name) {
+    if (!name) return NULL;
+    for (int i = 0; i < (int)(sizeof(g_工具特性) / sizeof(g_工具特性[0])); i++)
+        if (!strcmp(g_工具特性[i].name, name)) return &g_工具特性[i];
+    return NULL;
+}
+
 /* 只读模式下允许的工具（名字是内核本地的中文名） */
 static int 只读工具(const char *n) {
-    if (!n) return 0;
-    return !strcmp(n, "读文件") || !strcmp(n, "列目录") || !strcmp(n, "搜内容") ||
-           !strcmp(n, "取网页") || !strcmp(n, "执行命令") || !strcmp(n, "看图");
+    const 工具特性 *f = 工具特性查(n);
+    return f && f->只读;
 }
 
 /* 内核自带工具 + 已启用工具包（MCP）的工具，并成一个数组给模型 */
@@ -1065,8 +1123,8 @@ static int Python写点名(const char *code) {
 }
 
 /* 返回非 NULL = 硬拒，字符串就是给模型看的话 */
-static char *防注入闸(Session *s, const char *name, cJSON *args) {
-    if (getenv("MXY_KERNEL_UNLOCK")) return NULL;
+/* 逐字沿用改前的分支主体（9.1.14 起只由 防注入闸() 在表里标了 防注入 的工具上调用） */
+static char *防注入分派(Session *s, const char *name, cJSON *args) {
     Config *cfg = s ? s->cfg : NULL;
 
     if (!strcmp(name, "执行命令")) {
@@ -1114,6 +1172,13 @@ static char *防注入闸(Session *s, const char *name, cJSON *args) {
     return NULL;
 }
 
+static char *防注入闸(Session *s, const char *name, cJSON *args) {
+    if (getenv("MXY_KERNEL_UNLOCK")) return NULL;
+    const 工具特性 *f = 工具特性查(name);
+    if (!f || !f->防注入) return NULL;
+    return 防注入分派(s, name, args);
+}
+
 /* 会动到系统本身的位置，写这些地方还是要问一句 */
 static int 敏感路径(const char *path) {
     if (!path) return 0;
@@ -1151,26 +1216,27 @@ int tool_needs_confirm(Session *s, const char *name, cJSON *args) {
         return 0;
     }
 
-    /* 只读类不需要确认 */
-    if (!strcmp(name, "读文件") || !strcmp(name, "列目录") || !strcmp(name, "搜内容")) return 0;
+    /* 9.1.14：按工具特性表分派，逐类照抄改前那段 if/else 的条件 */
+    const 工具特性 *f = 工具特性查(name);
+    switch (f ? f->确认 : 确认_通用) {
+    case 确认_不用问:
+        /* 只读类 / 工具包管理：list、disable、enable 都不问 */
+        return 0;
 
-    /* 工具包管理：list/disable 不用问，enable 也不问（不破坏数据） */
-    if (!strcmp(name, "管理工具包")) return 0;
-
-    /* 技能：list 不问，add/delete 要问 */
-    if (!strcmp(name, "管理技能")) {
+    case 确认_按技能动作: {
+        /* 技能：list 不问，add/delete 要问 */
         const char *a = arg_str(args, "action", "list");
         return strcmp(a, "list") != 0;
     }
 
-    /* 手机工具：发通知/读剪贴板/电池不问，写剪贴板/打开/发短信要问 */
-    if (!strcmp(name, "手机")) {
+    case 确认_按手机动作: {
+        /* 手机工具：发通知/读剪贴板/电池不问，写剪贴板/打开/发短信要问 */
         const char *a = arg_str(args, "action", "");
         if (!strcmp(a, "notify") || !strcmp(a, "clipboard_get") || !strcmp(a, "battery")) return 0;
         return 1;
     }
 
-    if (!strcmp(name, "执行命令")) {
+    case 确认_按命令: {
         /* 开关关着就是彻底放开，连危险命令也不问；
            想恢复逐条确认，把 SHELL_CONFIRM 改回 on */
         if (!cfg->shell_confirm) return 0;
@@ -1180,8 +1246,11 @@ int tool_needs_confirm(Session *s, const char *name, cJSON *args) {
         return 1;
     }
 
-    if (!strcmp(name, "写文件") || !strcmp(name, "改文件")) {
+    case 确认_按文件开关:
         return cfg->tool_confirm;
+
+    default:
+        break;
     }
 
     const Tool *t = tool_find(name);
@@ -1191,20 +1260,24 @@ int tool_needs_confirm(Session *s, const char *name, cJSON *args) {
     return 1;
 }
 
-/* 确认框该显示哪种来源：拦的是内核、危险清单，还是敏感路径 */
+/* 确认框该显示哪种来源：拦的是内核、危险清单，还是敏感路径。
+   9.1.14：按工具特性表的「确认」类别分派（同 确认_按命令 / 确认_按文件开关 两档）。 */
 const char *tool_confirm_kind(Session *s, const char *name, cJSON *args) {
     Config *cfg = s->cfg;
-    if (!strcmp(name, "执行命令")) {
+    const 工具特性 *f = 工具特性查(name);
+    switch (f ? f->确认 : 确认_通用) {
+    case 确认_按命令: {
         const char *cmd = arg_str(args, "command", "");
         if (cfg->kernel_lock && kernel_lock_hit(cmd)) return "KERNEL_LOCK 内核保护";
         if (config_is_dangerous(cfg, cmd)) return "危险命令清单";
         return "命令执行";
     }
-    if (!strcmp(name, "写文件") || !strcmp(name, "改文件")) {
+    case 确认_按文件开关:
         if (敏感路径(arg_str(args, "path", ""))) return "敏感路径";
         return "写文件";
+    default:
+        return "需要确认的操作";
     }
-    return "需要确认的操作";
 }
 
 /* ============================================================
@@ -1227,6 +1300,77 @@ static char *截断输出(Config *cfg, const char *name, char *s) {
     r[cut] = '\0';
     strcat(r, 标记);
     return r;
+}
+
+/* 9.1.14：从 execute_tool 抽出的特殊工具派发（只搬代码，逻辑与文案一字不动） */
+static char *执行_管理工具包(Session *s, const char *name, cJSON *args) {
+    (void)name;
+        const char *action = arg_str(args, "action", "list");
+        if (!strcmp(action, "list")) {
+            return kits_list_text(s->cfg);
+        }
+        const char *n = arg_str(args, "name", "");
+        char *msg = NULL;
+        int ok = 0;
+        if (!strcmp(action, "enable")) {
+            ok = kits_enable(s->cfg, n, &msg);
+        } else if (!strcmp(action, "disable")) {
+            ok = kits_disable(s->cfg, n, &msg);
+        } else {
+            return str_dup("action 只能是 list / enable / disable");
+        }
+        StrBuf sb;
+        sb_init(&sb);
+        sb_printf(&sb, "%s：%s",
+                  ok ? (!strcmp(action,"enable") ? "已启用" : "已停用") : "失败",
+                  msg ? msg : "");
+        free(msg);
+        return sb_take(&sb);
+}
+
+static char *执行_上下文管理(Session *s, const char *name, cJSON *args) {
+    (void)name;
+        const char *action = arg_str(args, "action", "status");
+        StrBuf sb;
+        sb_init(&sb);
+
+        if (!strcmp(action, "status")) {
+            char *st = session_context_status(s);
+            sb_append(&sb, st ? st : "");
+            free(st);
+        } else if (!strcmp(action, "search")) {
+            const char *kw = arg_str(args, "keyword", "");
+            if (!*kw) return str_dup("search 需要 keyword");
+            char *r = session_search_context(s, kw, 40);
+            sb_append(&sb, r ? r : "");
+            free(r);
+        } else if (!strcmp(action, "decompress")) {
+            int id = arg_int(args, "id", 0);
+            char err[256] = {0};
+            if (session_decompress(s, id, err, sizeof(err))) {
+                sb_printf(&sb, "已恢复压缩区间 #%d 的原文（上下文会变长）", id);
+            } else {
+                sb_printf(&sb, "恢复失败：%s", err[0] ? err : "没找到这个编号");
+            }
+        } else if (!strcmp(action, "unfold")) {
+            s->折到 = 0;
+            s->折后输入 = 0;
+            free(s->折卡);
+            s->折卡 = NULL;
+            存盘(s);
+            sb_append(&sb, "已取消折叠，历史全部恢复原样（下一轮前缀会变，命中率掉一次）");
+        } else if (!strcmp(action, "compress")) {
+            int keep = arg_int(args, "keep_recent", s->cfg->keep_turns);
+            const char *强调 = arg_str(args, "emphasis", "保留关键决定、文件路径、未完成事项");
+            if (session_archive_with(s, 强调, keep)) {
+                sb_printf(&sb, "已压缩成摘要；原文已落盘，可用 action=decompress 或 search 找回");
+            } else {
+                sb_append(&sb, "没有可压缩的内容（保留轮数太少，或已压过）");
+            }
+        } else {
+            sb_append(&sb, "action 只能是 status / search / decompress / compress / unfold");
+        }
+        return sb_take(&sb);
 }
 
 char *execute_tool(Session *s, const char *name, cJSON *args) {
@@ -1275,74 +1419,14 @@ char *execute_tool(Session *s, const char *name, cJSON *args) {
             return str_dup("未取得用户确认，已跳过");
         }
     }
-    /* ---------- 工具包管理（3 合 1） ---------- */
-    if (!strcmp(name, "管理工具包")) {
-        const char *action = arg_str(args, "action", "list");
-        if (!strcmp(action, "list")) {
-            return kits_list_text(s->cfg);
-        }
-        const char *n = arg_str(args, "name", "");
-        char *msg = NULL;
-        int ok = 0;
-        if (!strcmp(action, "enable")) {
-            ok = kits_enable(s->cfg, n, &msg);
-        } else if (!strcmp(action, "disable")) {
-            ok = kits_disable(s->cfg, n, &msg);
-        } else {
-            return str_dup("action 只能是 list / enable / disable");
-        }
-        StrBuf sb;
-        sb_init(&sb);
-        sb_printf(&sb, "%s：%s",
-                  ok ? (!strcmp(action,"enable") ? "已启用" : "已停用") : "失败",
-                  msg ? msg : "");
-        free(msg);
-        return sb_take(&sb);
-    }
 
-    /* ---------- 上下文管理 ---------- */
-    if (!strcmp(name, "上下文管理")) {
-        const char *action = arg_str(args, "action", "status");
-        StrBuf sb;
-        sb_init(&sb);
 
-        if (!strcmp(action, "status")) {
-            char *st = session_context_status(s);
-            sb_append(&sb, st ? st : "");
-            free(st);
-        } else if (!strcmp(action, "search")) {
-            const char *kw = arg_str(args, "keyword", "");
-            if (!*kw) return str_dup("search 需要 keyword");
-            char *r = session_search_context(s, kw, 40);
-            sb_append(&sb, r ? r : "");
-            free(r);
-        } else if (!strcmp(action, "decompress")) {
-            int id = arg_int(args, "id", 0);
-            char err[256] = {0};
-            if (session_decompress(s, id, err, sizeof(err))) {
-                sb_printf(&sb, "已恢复压缩区间 #%d 的原文（上下文会变长）", id);
-            } else {
-                sb_printf(&sb, "恢复失败：%s", err[0] ? err : "没找到这个编号");
-            }
-        } else if (!strcmp(action, "unfold")) {
-            s->折到 = 0;
-            s->折后输入 = 0;
-            free(s->折卡);
-            s->折卡 = NULL;
-            存盘(s);
-            sb_append(&sb, "已取消折叠，历史全部恢复原样（下一轮前缀会变，命中率掉一次）");
-        } else if (!strcmp(action, "compress")) {
-            int keep = arg_int(args, "keep_recent", s->cfg->keep_turns);
-            const char *强调 = arg_str(args, "emphasis", "保留关键决定、文件路径、未完成事项");
-            if (session_archive_with(s, 强调, keep)) {
-                sb_printf(&sb, "已压缩成摘要；原文已落盘，可用 action=decompress 或 search 找回");
-            } else {
-                sb_append(&sb, "没有可压缩的内容（保留轮数太少，或已压过）");
-            }
-        } else {
-            sb_append(&sb, "action 只能是 status / search / decompress / compress / unfold");
-        }
-        return sb_take(&sb);
+    /* 9.1.14：按工具特性表的「派发」类别走特殊工具，其余落到底下的查表执行 */
+    const 工具特性 *特 = 工具特性查(name);
+    switch (特 ? 特->派发 : 派发_普通) {
+    case 派发_工具包管理: return 执行_管理工具包(s, name, args);
+    case 派发_上下文管理: return 执行_上下文管理(s, name, args);
+    default: break;
     }
 
     /* 目标按与参数验证相同的顺序解析，避免同名工具更换执行身份。 */
