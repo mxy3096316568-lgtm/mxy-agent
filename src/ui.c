@@ -1462,6 +1462,7 @@ typedef enum {
     主题项_颜色,   /* 设颜色：非法值退回默认 */
     主题项_文本,   /* 抄 */
     主题项_开关,   /* config_parse_bool */
+    主题项_数字,   /* atoi 后夹在 [下限, 上限] */
 } 主题项类型;
 
 typedef struct {
@@ -1470,56 +1471,73 @@ typedef struct {
     size_t     偏移;      /* offsetof(Theme, 字段) */
     size_t     大小;      /* 字段字节数，抄/设颜色 的 n */
     const char *默认值;   /* 只有颜色用，其余写 NULL */
+    int        下限;      /* 只有数字用，其余写 0 */
+    int        上限;
 } 主题项;
 
 static const 主题项 主题项表[] = {
-    { "用户色", 主题项_颜色, offsetof(Theme, 用户), sizeof(((Theme *)0)->用户), "36" },
-    { "AI色", 主题项_颜色, offsetof(Theme, AI), sizeof(((Theme *)0)->AI), "32" },
-    { "工具色", 主题项_颜色, offsetof(Theme, 工具), sizeof(((Theme *)0)->工具), "33" },
-    { "系统色", 主题项_颜色, offsetof(Theme, 系统), sizeof(((Theme *)0)->系统), "90" },
-    { "思考色", 主题项_颜色, offsetof(Theme, 思考), sizeof(((Theme *)0)->思考), "90" },
-    { "横线色", 主题项_颜色, offsetof(Theme, 横线), sizeof(((Theme *)0)->横线), "90" },
-    { "状态栏", 主题项_颜色, offsetof(Theme, 状态栏), sizeof(((Theme *)0)->状态栏), "1;97;48;5;236" },
-    { "指标栏", 主题项_颜色, offsetof(Theme, 指标栏), sizeof(((Theme *)0)->指标栏), "90;48;5;236" },
-    { "强调色", 主题项_颜色, offsetof(Theme, 强调), sizeof(((Theme *)0)->强调), "96" },
-    { "输入色", 主题项_颜色, offsetof(Theme, 输入), sizeof(((Theme *)0)->输入), "96" },
-    { "分隔线开关", 主题项_开关, offsetof(Theme, 分隔线开关), sizeof(((Theme *)0)->分隔线开关), NULL },
-    { "用户分隔", 主题项_文本, offsetof(Theme, 用户分隔), sizeof(((Theme *)0)->用户分隔), NULL },
-    { "AI分隔", 主题项_文本, offsetof(Theme, AI分隔), sizeof(((Theme *)0)->AI分隔), NULL },
-    { "分隔线字符", 主题项_文本, offsetof(Theme, 分隔线字符), sizeof(((Theme *)0)->分隔线字符), NULL },
-    { "分隔线宽度", 主题项_文本, offsetof(Theme, 分隔线宽度), sizeof(((Theme *)0)->分隔线宽度), NULL },
-    { "输入前缀", 主题项_文本, offsetof(Theme, 输入前缀), sizeof(((Theme *)0)->输入前缀), NULL },
-    { "输入提示", 主题项_文本, offsetof(Theme, 输入提示), sizeof(((Theme *)0)->输入提示), NULL },
-    { "插话提示", 主题项_文本, offsetof(Theme, 插话提示), sizeof(((Theme *)0)->插话提示), NULL },
-    { "就绪文案", 主题项_文本, offsetof(Theme, 就绪文案), sizeof(((Theme *)0)->就绪文案), NULL },
-    { "中断文案", 主题项_文本, offsetof(Theme, 中断文案), sizeof(((Theme *)0)->中断文案), NULL },
-    { "状态栏开关", 主题项_开关, offsetof(Theme, 状态栏开关), sizeof(((Theme *)0)->状态栏开关), NULL },
-    { "指标栏开关", 主题项_开关, offsetof(Theme, 指标栏开关), sizeof(((Theme *)0)->指标栏开关), NULL },
-    { "思考中文案", 主题项_文本, offsetof(Theme, 思考中), sizeof(((Theme *)0)->思考中), NULL },
-    { "思考完成文案", 主题项_文本, offsetof(Theme, 思考完成), sizeof(((Theme *)0)->思考完成), NULL },
-    { "指标栏显示", 主题项_文本, offsetof(Theme, 指标显示), sizeof(((Theme *)0)->指标显示), NULL },
-    { "面板标签输入", 主题项_文本, offsetof(Theme, 标签输入), sizeof(((Theme *)0)->标签输入), NULL },
-    { "面板标签状态", 主题项_文本, offsetof(Theme, 标签状态), sizeof(((Theme *)0)->标签状态), NULL },
-    { "面板标签指标", 主题项_文本, offsetof(Theme, 标签指标), sizeof(((Theme *)0)->标签指标), NULL },
-    { "状态栏格式", 主题项_文本, offsetof(Theme, 状态栏格式), sizeof(((Theme *)0)->状态栏格式), NULL },
-    { "命令排队文案", 主题项_文本, offsetof(Theme, 命令排队文案), sizeof(((Theme *)0)->命令排队文案), NULL },
-    { "面板左上", 主题项_文本, offsetof(Theme, 面板左上), sizeof(((Theme *)0)->面板左上), NULL },
-    { "面板右上", 主题项_文本, offsetof(Theme, 面板右上), sizeof(((Theme *)0)->面板右上), NULL },
-    { "面板左下", 主题项_文本, offsetof(Theme, 面板左下), sizeof(((Theme *)0)->面板左下), NULL },
-    { "面板右下", 主题项_文本, offsetof(Theme, 面板右下), sizeof(((Theme *)0)->面板右下), NULL },
-    { "面板横线", 主题项_文本, offsetof(Theme, 面板横线), sizeof(((Theme *)0)->面板横线), NULL },
-    { "面板竖线", 主题项_文本, offsetof(Theme, 面板竖线), sizeof(((Theme *)0)->面板竖线), NULL },
-    { "面板左中", 主题项_文本, offsetof(Theme, 面板左中), sizeof(((Theme *)0)->面板左中), NULL },
-    { "面板右中", 主题项_文本, offsetof(Theme, 面板右中), sizeof(((Theme *)0)->面板右中), NULL },
-    { "消息间隔行", 主题项_开关, offsetof(Theme, 消息间隔行), sizeof(((Theme *)0)->消息间隔行), NULL },
-    { "剥markdown", 主题项_开关, offsetof(Theme, 剥markdown), sizeof(((Theme *)0)->剥markdown), NULL },
-    { "窄屏收缩顺序", 主题项_文本, offsetof(Theme, 窄屏收缩顺序), sizeof(((Theme *)0)->窄屏收缩顺序), NULL },
-    { "输入竖线", 主题项_开关, offsetof(Theme, 输入竖线), sizeof(((Theme *)0)->输入竖线), NULL },
-    { "输入上边框", 主题项_开关, offsetof(Theme, 输入上边框), sizeof(((Theme *)0)->输入上边框), NULL },
-    { "输入下边框", 主题项_开关, offsetof(Theme, 输入下边框), sizeof(((Theme *)0)->输入下边框), NULL },
+    { "用户色", 主题项_颜色, offsetof(Theme, 用户), sizeof(((Theme *)0)->用户), "36", 0, 0 },
+    { "AI色", 主题项_颜色, offsetof(Theme, AI), sizeof(((Theme *)0)->AI), "32", 0, 0 },
+    { "工具色", 主题项_颜色, offsetof(Theme, 工具), sizeof(((Theme *)0)->工具), "33", 0, 0 },
+    { "系统色", 主题项_颜色, offsetof(Theme, 系统), sizeof(((Theme *)0)->系统), "90", 0, 0 },
+    { "思考色", 主题项_颜色, offsetof(Theme, 思考), sizeof(((Theme *)0)->思考), "90", 0, 0 },
+    { "横线色", 主题项_颜色, offsetof(Theme, 横线), sizeof(((Theme *)0)->横线), "90", 0, 0 },
+    { "状态栏", 主题项_颜色, offsetof(Theme, 状态栏), sizeof(((Theme *)0)->状态栏), "1;97;48;5;236", 0, 0 },
+    { "指标栏", 主题项_颜色, offsetof(Theme, 指标栏), sizeof(((Theme *)0)->指标栏), "90;48;5;236", 0, 0 },
+    { "强调色", 主题项_颜色, offsetof(Theme, 强调), sizeof(((Theme *)0)->强调), "96", 0, 0 },
+    { "输入色", 主题项_颜色, offsetof(Theme, 输入), sizeof(((Theme *)0)->输入), "96", 0, 0 },
+    { "分隔线开关", 主题项_开关, offsetof(Theme, 分隔线开关), sizeof(((Theme *)0)->分隔线开关), NULL, 0, 0 },
+    { "用户分隔", 主题项_文本, offsetof(Theme, 用户分隔), sizeof(((Theme *)0)->用户分隔), NULL, 0, 0 },
+    { "AI分隔", 主题项_文本, offsetof(Theme, AI分隔), sizeof(((Theme *)0)->AI分隔), NULL, 0, 0 },
+    { "分隔线字符", 主题项_文本, offsetof(Theme, 分隔线字符), sizeof(((Theme *)0)->分隔线字符), NULL, 0, 0 },
+    { "分隔线宽度", 主题项_文本, offsetof(Theme, 分隔线宽度), sizeof(((Theme *)0)->分隔线宽度), NULL, 0, 0 },
+    { "输入前缀", 主题项_文本, offsetof(Theme, 输入前缀), sizeof(((Theme *)0)->输入前缀), NULL, 0, 0 },
+    { "输入提示", 主题项_文本, offsetof(Theme, 输入提示), sizeof(((Theme *)0)->输入提示), NULL, 0, 0 },
+    { "插话提示", 主题项_文本, offsetof(Theme, 插话提示), sizeof(((Theme *)0)->插话提示), NULL, 0, 0 },
+    { "就绪文案", 主题项_文本, offsetof(Theme, 就绪文案), sizeof(((Theme *)0)->就绪文案), NULL, 0, 0 },
+    { "中断文案", 主题项_文本, offsetof(Theme, 中断文案), sizeof(((Theme *)0)->中断文案), NULL, 0, 0 },
+    { "状态栏开关", 主题项_开关, offsetof(Theme, 状态栏开关), sizeof(((Theme *)0)->状态栏开关), NULL, 0, 0 },
+    { "指标栏开关", 主题项_开关, offsetof(Theme, 指标栏开关), sizeof(((Theme *)0)->指标栏开关), NULL, 0, 0 },
+    { "思考中文案", 主题项_文本, offsetof(Theme, 思考中), sizeof(((Theme *)0)->思考中), NULL, 0, 0 },
+    { "思考完成文案", 主题项_文本, offsetof(Theme, 思考完成), sizeof(((Theme *)0)->思考完成), NULL, 0, 0 },
+    { "指标栏显示", 主题项_文本, offsetof(Theme, 指标显示), sizeof(((Theme *)0)->指标显示), NULL, 0, 0 },
+    { "面板标签输入", 主题项_文本, offsetof(Theme, 标签输入), sizeof(((Theme *)0)->标签输入), NULL, 0, 0 },
+    { "面板标签状态", 主题项_文本, offsetof(Theme, 标签状态), sizeof(((Theme *)0)->标签状态), NULL, 0, 0 },
+    { "面板标签指标", 主题项_文本, offsetof(Theme, 标签指标), sizeof(((Theme *)0)->标签指标), NULL, 0, 0 },
+    { "状态栏格式", 主题项_文本, offsetof(Theme, 状态栏格式), sizeof(((Theme *)0)->状态栏格式), NULL, 0, 0 },
+    { "命令排队文案", 主题项_文本, offsetof(Theme, 命令排队文案), sizeof(((Theme *)0)->命令排队文案), NULL, 0, 0 },
+    { "面板左上", 主题项_文本, offsetof(Theme, 面板左上), sizeof(((Theme *)0)->面板左上), NULL, 0, 0 },
+    { "面板右上", 主题项_文本, offsetof(Theme, 面板右上), sizeof(((Theme *)0)->面板右上), NULL, 0, 0 },
+    { "面板左下", 主题项_文本, offsetof(Theme, 面板左下), sizeof(((Theme *)0)->面板左下), NULL, 0, 0 },
+    { "面板右下", 主题项_文本, offsetof(Theme, 面板右下), sizeof(((Theme *)0)->面板右下), NULL, 0, 0 },
+    { "面板横线", 主题项_文本, offsetof(Theme, 面板横线), sizeof(((Theme *)0)->面板横线), NULL, 0, 0 },
+    { "面板竖线", 主题项_文本, offsetof(Theme, 面板竖线), sizeof(((Theme *)0)->面板竖线), NULL, 0, 0 },
+    { "面板左中", 主题项_文本, offsetof(Theme, 面板左中), sizeof(((Theme *)0)->面板左中), NULL, 0, 0 },
+    { "面板右中", 主题项_文本, offsetof(Theme, 面板右中), sizeof(((Theme *)0)->面板右中), NULL, 0, 0 },
+    { "消息间隔行", 主题项_开关, offsetof(Theme, 消息间隔行), sizeof(((Theme *)0)->消息间隔行), NULL, 0, 0 },
+    { "剥markdown", 主题项_开关, offsetof(Theme, 剥markdown), sizeof(((Theme *)0)->剥markdown), NULL, 0, 0 },
+    { "窄屏收缩顺序", 主题项_文本, offsetof(Theme, 窄屏收缩顺序), sizeof(((Theme *)0)->窄屏收缩顺序), NULL, 0, 0 },
+    { "输入竖线", 主题项_开关, offsetof(Theme, 输入竖线), sizeof(((Theme *)0)->输入竖线), NULL, 0, 0 },
+    { "输入上边框", 主题项_开关, offsetof(Theme, 输入上边框), sizeof(((Theme *)0)->输入上边框), NULL, 0, 0 },
+    { "输入下边框", 主题项_开关, offsetof(Theme, 输入下边框), sizeof(((Theme *)0)->输入下边框), NULL, 0, 0 },
+    /* 数字项：前 5 列同上，后两列是夹取的上下限 */
+    { "左边距",   主题项_数字, offsetof(Theme, 左边距),   sizeof(((Theme *)0)->左边距),   NULL, 0, 8 },
+    { "右边距",   主题项_数字, offsetof(Theme, 右边距),   sizeof(((Theme *)0)->右边距),   NULL, 0, 8 },
+    { "会话条数", 主题项_数字, offsetof(Theme, 会话条数), sizeof(((Theme *)0)->会话条数), NULL, 1, 会话上限 },
 };
 
-/* 表里查到的简单项：颜色 / 文本 / 开关。查到返回 1，没查到返回 0 */
+/* 开关字段按 int 读写，类型必须真是 int —— 类型错了在这里就编译不过。
+   表里每加一行「主题项_开关」，就要在这里补一行断言。 */
+_Static_assert(sizeof(((Theme *)0)->分隔线开关) == sizeof(int), "开关字段必须是 int");
+_Static_assert(sizeof(((Theme *)0)->状态栏开关) == sizeof(int), "开关字段必须是 int");
+_Static_assert(sizeof(((Theme *)0)->指标栏开关) == sizeof(int), "开关字段必须是 int");
+_Static_assert(sizeof(((Theme *)0)->消息间隔行) == sizeof(int), "开关字段必须是 int");
+_Static_assert(sizeof(((Theme *)0)->剥markdown) == sizeof(int), "开关字段必须是 int");
+_Static_assert(sizeof(((Theme *)0)->输入竖线)   == sizeof(int), "开关字段必须是 int");
+_Static_assert(sizeof(((Theme *)0)->输入上边框) == sizeof(int), "开关字段必须是 int");
+_Static_assert(sizeof(((Theme *)0)->输入下边框) == sizeof(int), "开关字段必须是 int");
+
+/* 表里查到的简单项：颜色 / 文本 / 开关 / 数字。查到返回 1，没查到返回 0 */
 static int 解析主题行(TUI *t, const char *k, const char *v) {
     for (size_t i = 0; i < sizeof(主题项表) / sizeof(主题项表[0]); i++) {
         const 主题项 *项 = &主题项表[i];
@@ -1529,6 +1547,13 @@ static int 解析主题行(TUI *t, const char *k, const char *v) {
         case 主题项_颜色: 设颜色(字段, 项->大小, k, v, 项->默认值); break;
         case 主题项_文本: 抄(字段, 项->大小, v); break;
         case 主题项_开关: *(int *)字段 = config_parse_bool(v, *(int *)字段); break;
+        case 主题项_数字: {
+            int n = atoi(v);
+            if (n < 项->下限) n = 项->下限;
+            if (n > 项->上限) n = 项->上限;
+            *(int *)字段 = n;
+            break;
+        }
         }
         return 1;
     }
@@ -1547,8 +1572,6 @@ static void 解析主题数值(TUI *t, const char *k, const char *v) {
                 抄(t->theme.数字单位, sizeof(t->theme.数字单位), v);
             else log_debug("界面.txt 数字单位只支持 auto/K/M，已用默认");
         }
-        else if (!strcmp(k, "左边距")) { t->theme.左边距 = atoi(v); if (t->theme.左边距 < 0) t->theme.左边距 = 0; if (t->theme.左边距 > 8) t->theme.左边距 = 8; }
-        else if (!strcmp(k, "右边距")) { t->theme.右边距 = atoi(v); if (t->theme.右边距 < 0) t->theme.右边距 = 0; if (t->theme.右边距 > 8) t->theme.右边距 = 8; }
         else if (!strcmp(k, "续行缩进")) {
             if (!strcmp(v, "前缀") || !strcmp(v, "prefix")) t->theme.续行缩进模式 = 1;
             else if (!strcmp(v, "顶格") || !strcmp(v, "none") || !strcmp(v, "0")) t->theme.续行缩进模式 = 0;
@@ -1573,12 +1596,6 @@ static void 解析主题数值(TUI *t, const char *k, const char *v) {
             } else {
                 log_debug("界面.txt 输入边框只支持 auto/box/round/double/rule/none");
             }
-        }
-        else if (!strcmp(k, "会话条数")) {
-            int n = atoi(v);
-            if (n < 1) n = 1;
-            if (n > 会话上限) n = 会话上限;
-            t->theme.会话条数 = n;
         }
 }
 
