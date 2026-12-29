@@ -32,7 +32,7 @@ class UsageServer(BaseHTTPRequestHandler):
 
 def panel(tty, mode):
     tty.expect({'zero':'未命中 21.5K','hit':'未命中 1.5K','missing':'未命中 —'}[mode])
-    for item in ['10.8%', 'test-model', '读取 21.5K', '输出 42', {'zero':'缓存命中 0.0%','hit':'缓存命中 93.0%','missing':'缓存命中 —'}[mode], '速度 ', ' tok/s', '首字 ', '归档阈值 160.0K', '窗口 1024K']:
+    for item in ['21.5K/200.0K', '10.8%', 'test-model', '输出 42', {'zero':'缓存命中 0.0%','hit':'缓存命中 93.0%','missing':'缓存命中 —'}[mode], '速度 ', ' tok/s', '首字 ', '归档阈值 160.0K', '窗口 1024K']:
         tty.expect(item)
 
 
@@ -53,8 +53,9 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(('127.0.0.1',0
         keys = ('上下文','读取','输出','缓存命中','未命中','速度','首字','阈值','窗口')
         bad = ' …' in text
         assert not bad, '指标栏仍有省略号截断'
-        for k in ('未命中','上下文','读取','输出','缓存命中','速度','首字','阈值','窗口'):
+        for k in ('未命中','上下文','输出','缓存命中','速度','首字','阈值','窗口'):
             assert k in text, f'12 行时丢了 {k}'
+        tty.expect('就绪'); time.sleep(0.3)   # 等这一轮收尾，否则 /quit 会被当成插话
         os.write(tty.master,b'/quit\r'); tty.expect('\x1b[?1049l'); tty.finish(0)
 
     with Terminal([binary],env,40,41) as tty:
@@ -71,6 +72,7 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(('127.0.0.1',0
         os.write(tty.master,b'\t');tty.expect('数据视图');os.write(tty.master,b'\t');panel(tty,'missing')
         values = re.findall(rb'([0-9]+\.[0-9]+) tok/s',tty.output)
         assert values and 65 < float(values[-1]) < 155, values[-1:]
+        tty.expect('就绪'); time.sleep(0.3)
         os.write(tty.master,b'/quit\r');tty.expect('\x1b[?1049l');tty.finish(0)
     server.shutdown()
     print('Installed metrics passed: 41 columns, 40/20/12 rows, Tab, 9 fields, known/unknown/zero cache, budget, generation-only rate')

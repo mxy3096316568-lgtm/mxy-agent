@@ -1,0 +1,5 @@
+.mxy-build.*
+03-临时-编译.log
+mxy
+__pycache__/
+*.pyc

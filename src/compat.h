@@ -52,11 +52,21 @@
 #if !defined(__GNUC__) || defined(__TINYC__)
 /* 非 GCC 系编译器（比如 tcc）：手工实现这些内建 */
 
+#ifndef __builtin_nanf
 #define __builtin_nanf(x) (0.0f / 0.0f)
+#endif
+#ifndef __builtin_nan
 #define __builtin_nan(x) (0.0 / 0.0)
+#endif
+#ifndef __builtin_isnan
 #define __builtin_isnan(x) ((x) != (x))
+#endif
+#ifndef __builtin_isinf
 #define __builtin_isinf(x) ((x) > 1e308 || (x) < -1e308)
+#endif
+#ifndef __builtin_object_size
 #define __builtin_object_size(p, t) ((unsigned long)-1)
+#endif
 
 /*
  * fortify 包装：透传到底层 libc 函数。
@@ -64,16 +74,32 @@
  * （当头部已经用宏把 memcpy 指过来时，宏展开不会自己吃自己，
  *   调用会落到底层函数上。）
  */
+#ifndef __builtin___memcpy_chk
 #define __builtin___memcpy_chk(d, s, n, z)      memcpy((d), (s), (n))
+#endif
+#ifndef __builtin___memmove_chk
 #define __builtin___memmove_chk(d, s, n, z)     memmove((d), (s), (n))
+#endif
+#ifndef __builtin___memset_chk
 #define __builtin___memset_chk(d, c, n, z)      memset((d), (c), (n))
+#endif
+#ifndef __builtin___strcpy_chk
 #define __builtin___strcpy_chk(d, s, z)         strcpy((d), (s))
+#endif
+#ifndef __builtin___strncpy_chk
 #define __builtin___strncpy_chk(d, s, n, z)     strncpy((d), (s), (n))
+#endif
+#ifndef __builtin___strcat_chk
 #define __builtin___strcat_chk(d, s, z)         strcat((d), (s))
+#endif
+#ifndef __builtin___sprintf_chk
 #define __builtin___sprintf_chk(s, f, l, fmt, ...) \
     sprintf((s), (fmt), __VA_ARGS__)
+#endif
+#ifndef __builtin___snprintf_chk
 #define __builtin___snprintf_chk(s, n, f, l, fmt, ...) \
     snprintf((s), (n), (fmt), __VA_ARGS__)
+#endif
 
 /* 网络头文件（endian.h）会用到字节序内建；tcc 没有，手写一套。 */
 #define __builtin_bswap16(x) ((unsigned short)( \

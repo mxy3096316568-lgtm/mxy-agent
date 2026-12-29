@@ -131,6 +131,21 @@ static void test_config(void) {
         put_config(bad[i]);
         rejected(&cfg);
     }
+    /* 9.1.13：ENDPOINT 末尾是 /v1 时要自动补 /chat/completions；
+       补不下（会超过 endpoint[512]）整条配置判无效，不许截出半个 URL。 */
+    {
+        char big_endpoint[520];
+        int n = snprintf(big_endpoint, sizeof(big_endpoint), "ENDPOINT=https://");
+        for (int i = 0; i < 490; i++) big_endpoint[n++] = 'a';
+        n += snprintf(big_endpoint + n, sizeof(big_endpoint) - (size_t)n, "/v1\n");
+        assert(n > 0 && (size_t)n < sizeof(big_endpoint));
+        put_config(big_endpoint);
+        rejected(&cfg);
+    }
+    /* 补得下的照旧自动补全 */
+    put_config("ENDPOINT=https://offline.invalid/v1\n");
+    assert(config_reload(&cfg) == 0);
+    assert(strstr(cfg.endpoint, "/v1/chat/completions") != NULL);
     put_config("MAX_TURNS=22\nAUTO_ALLOW=on\n");
     assert(!unlink(policy_path));
     rejected(&cfg);

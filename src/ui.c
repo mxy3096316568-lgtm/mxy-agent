@@ -42,6 +42,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <stddef.h>
 #include <time.h>
 #include <signal.h>
 #include <stdio.h>
@@ -1455,6 +1456,149 @@ static void 主题默认(Theme *th) {
  * 值的写法和终端 SGR 参数一样：36、1;97、38;5;110、48;5;236。
  * 非法值一律退回默认并记日志，绝不让坏值进渲染路径。
  */
+/* ---------- 界面.txt 解析：一张表 + 两个解析器 ---------- */
+
+typedef enum {
+    主题项_颜色,   /* 设颜色：非法值退回默认 */
+    主题项_文本,   /* 抄 */
+    主题项_开关,   /* config_parse_bool */
+    主题项_数字,   /* atoi 后夹在 [下限, 上限] */
+} 主题项类型;
+
+typedef struct {
+    const char *键;
+    主题项类型 类型;
+    size_t     偏移;      /* offsetof(Theme, 字段) */
+    size_t     大小;      /* 字段字节数，抄/设颜色 的 n */
+    const char *默认值;   /* 只有颜色用，其余写 NULL */
+    int        下限;      /* 只有数字用，其余写 0 */
+    int        上限;
+} 主题项;
+
+static const 主题项 主题项表[] = {
+    { "用户色", 主题项_颜色, offsetof(Theme, 用户), sizeof(((Theme *)0)->用户), "36", 0, 0 },
+    { "AI色", 主题项_颜色, offsetof(Theme, AI), sizeof(((Theme *)0)->AI), "32", 0, 0 },
+    { "工具色", 主题项_颜色, offsetof(Theme, 工具), sizeof(((Theme *)0)->工具), "33", 0, 0 },
+    { "系统色", 主题项_颜色, offsetof(Theme, 系统), sizeof(((Theme *)0)->系统), "90", 0, 0 },
+    { "思考色", 主题项_颜色, offsetof(Theme, 思考), sizeof(((Theme *)0)->思考), "90", 0, 0 },
+    { "横线色", 主题项_颜色, offsetof(Theme, 横线), sizeof(((Theme *)0)->横线), "90", 0, 0 },
+    { "状态栏", 主题项_颜色, offsetof(Theme, 状态栏), sizeof(((Theme *)0)->状态栏), "1;97;48;5;236", 0, 0 },
+    { "指标栏", 主题项_颜色, offsetof(Theme, 指标栏), sizeof(((Theme *)0)->指标栏), "90;48;5;236", 0, 0 },
+    { "强调色", 主题项_颜色, offsetof(Theme, 强调), sizeof(((Theme *)0)->强调), "96", 0, 0 },
+    { "输入色", 主题项_颜色, offsetof(Theme, 输入), sizeof(((Theme *)0)->输入), "96", 0, 0 },
+    { "分隔线开关", 主题项_开关, offsetof(Theme, 分隔线开关), sizeof(((Theme *)0)->分隔线开关), NULL, 0, 0 },
+    { "用户分隔", 主题项_文本, offsetof(Theme, 用户分隔), sizeof(((Theme *)0)->用户分隔), NULL, 0, 0 },
+    { "AI分隔", 主题项_文本, offsetof(Theme, AI分隔), sizeof(((Theme *)0)->AI分隔), NULL, 0, 0 },
+    { "分隔线字符", 主题项_文本, offsetof(Theme, 分隔线字符), sizeof(((Theme *)0)->分隔线字符), NULL, 0, 0 },
+    { "分隔线宽度", 主题项_文本, offsetof(Theme, 分隔线宽度), sizeof(((Theme *)0)->分隔线宽度), NULL, 0, 0 },
+    { "输入前缀", 主题项_文本, offsetof(Theme, 输入前缀), sizeof(((Theme *)0)->输入前缀), NULL, 0, 0 },
+    { "输入提示", 主题项_文本, offsetof(Theme, 输入提示), sizeof(((Theme *)0)->输入提示), NULL, 0, 0 },
+    { "插话提示", 主题项_文本, offsetof(Theme, 插话提示), sizeof(((Theme *)0)->插话提示), NULL, 0, 0 },
+    { "就绪文案", 主题项_文本, offsetof(Theme, 就绪文案), sizeof(((Theme *)0)->就绪文案), NULL, 0, 0 },
+    { "中断文案", 主题项_文本, offsetof(Theme, 中断文案), sizeof(((Theme *)0)->中断文案), NULL, 0, 0 },
+    { "状态栏开关", 主题项_开关, offsetof(Theme, 状态栏开关), sizeof(((Theme *)0)->状态栏开关), NULL, 0, 0 },
+    { "指标栏开关", 主题项_开关, offsetof(Theme, 指标栏开关), sizeof(((Theme *)0)->指标栏开关), NULL, 0, 0 },
+    { "思考中文案", 主题项_文本, offsetof(Theme, 思考中), sizeof(((Theme *)0)->思考中), NULL, 0, 0 },
+    { "思考完成文案", 主题项_文本, offsetof(Theme, 思考完成), sizeof(((Theme *)0)->思考完成), NULL, 0, 0 },
+    { "指标栏显示", 主题项_文本, offsetof(Theme, 指标显示), sizeof(((Theme *)0)->指标显示), NULL, 0, 0 },
+    { "面板标签输入", 主题项_文本, offsetof(Theme, 标签输入), sizeof(((Theme *)0)->标签输入), NULL, 0, 0 },
+    { "面板标签状态", 主题项_文本, offsetof(Theme, 标签状态), sizeof(((Theme *)0)->标签状态), NULL, 0, 0 },
+    { "面板标签指标", 主题项_文本, offsetof(Theme, 标签指标), sizeof(((Theme *)0)->标签指标), NULL, 0, 0 },
+    { "状态栏格式", 主题项_文本, offsetof(Theme, 状态栏格式), sizeof(((Theme *)0)->状态栏格式), NULL, 0, 0 },
+    { "命令排队文案", 主题项_文本, offsetof(Theme, 命令排队文案), sizeof(((Theme *)0)->命令排队文案), NULL, 0, 0 },
+    { "面板左上", 主题项_文本, offsetof(Theme, 面板左上), sizeof(((Theme *)0)->面板左上), NULL, 0, 0 },
+    { "面板右上", 主题项_文本, offsetof(Theme, 面板右上), sizeof(((Theme *)0)->面板右上), NULL, 0, 0 },
+    { "面板左下", 主题项_文本, offsetof(Theme, 面板左下), sizeof(((Theme *)0)->面板左下), NULL, 0, 0 },
+    { "面板右下", 主题项_文本, offsetof(Theme, 面板右下), sizeof(((Theme *)0)->面板右下), NULL, 0, 0 },
+    { "面板横线", 主题项_文本, offsetof(Theme, 面板横线), sizeof(((Theme *)0)->面板横线), NULL, 0, 0 },
+    { "面板竖线", 主题项_文本, offsetof(Theme, 面板竖线), sizeof(((Theme *)0)->面板竖线), NULL, 0, 0 },
+    { "面板左中", 主题项_文本, offsetof(Theme, 面板左中), sizeof(((Theme *)0)->面板左中), NULL, 0, 0 },
+    { "面板右中", 主题项_文本, offsetof(Theme, 面板右中), sizeof(((Theme *)0)->面板右中), NULL, 0, 0 },
+    { "消息间隔行", 主题项_开关, offsetof(Theme, 消息间隔行), sizeof(((Theme *)0)->消息间隔行), NULL, 0, 0 },
+    { "剥markdown", 主题项_开关, offsetof(Theme, 剥markdown), sizeof(((Theme *)0)->剥markdown), NULL, 0, 0 },
+    { "窄屏收缩顺序", 主题项_文本, offsetof(Theme, 窄屏收缩顺序), sizeof(((Theme *)0)->窄屏收缩顺序), NULL, 0, 0 },
+    { "输入竖线", 主题项_开关, offsetof(Theme, 输入竖线), sizeof(((Theme *)0)->输入竖线), NULL, 0, 0 },
+    { "输入上边框", 主题项_开关, offsetof(Theme, 输入上边框), sizeof(((Theme *)0)->输入上边框), NULL, 0, 0 },
+    { "输入下边框", 主题项_开关, offsetof(Theme, 输入下边框), sizeof(((Theme *)0)->输入下边框), NULL, 0, 0 },
+    /* 数字项：前 5 列同上，后两列是夹取的上下限 */
+    { "左边距",   主题项_数字, offsetof(Theme, 左边距),   sizeof(((Theme *)0)->左边距),   NULL, 0, 8 },
+    { "右边距",   主题项_数字, offsetof(Theme, 右边距),   sizeof(((Theme *)0)->右边距),   NULL, 0, 8 },
+    { "会话条数", 主题项_数字, offsetof(Theme, 会话条数), sizeof(((Theme *)0)->会话条数), NULL, 1, 会话上限 },
+};
+
+/* 开关字段按 int 读写，类型必须真是 int —— 类型错了在这里就编译不过。
+   表里每加一行「主题项_开关」，就要在这里补一行断言。 */
+_Static_assert(sizeof(((Theme *)0)->分隔线开关) == sizeof(int), "开关字段必须是 int");
+_Static_assert(sizeof(((Theme *)0)->状态栏开关) == sizeof(int), "开关字段必须是 int");
+_Static_assert(sizeof(((Theme *)0)->指标栏开关) == sizeof(int), "开关字段必须是 int");
+_Static_assert(sizeof(((Theme *)0)->消息间隔行) == sizeof(int), "开关字段必须是 int");
+_Static_assert(sizeof(((Theme *)0)->剥markdown) == sizeof(int), "开关字段必须是 int");
+_Static_assert(sizeof(((Theme *)0)->输入竖线)   == sizeof(int), "开关字段必须是 int");
+_Static_assert(sizeof(((Theme *)0)->输入上边框) == sizeof(int), "开关字段必须是 int");
+_Static_assert(sizeof(((Theme *)0)->输入下边框) == sizeof(int), "开关字段必须是 int");
+
+/* 表里查到的简单项：颜色 / 文本 / 开关 / 数字。查到返回 1，没查到返回 0 */
+static int 解析主题行(TUI *t, const char *k, const char *v) {
+    for (size_t i = 0; i < sizeof(主题项表) / sizeof(主题项表[0]); i++) {
+        const 主题项 *项 = &主题项表[i];
+        if (strcmp(k, 项->键)) continue;
+        char *字段 = (char *)&t->theme + 项->偏移;
+        switch (项->类型) {
+        case 主题项_颜色: 设颜色(字段, 项->大小, k, v, 项->默认值); break;
+        case 主题项_文本: 抄(字段, 项->大小, v); break;
+        case 主题项_开关: *(int *)字段 = config_parse_bool(v, *(int *)字段); break;
+        case 主题项_数字: {
+            int n = atoi(v);
+            if (n < 项->下限) n = 项->下限;
+            if (n > 项->上限) n = 项->上限;
+            *(int *)字段 = n;
+            break;
+        }
+        }
+        return 1;
+    }
+    return 0;
+}
+
+/* 表里放不下的那些：枚举、带范围的数字、多字段联动。逻辑与改前一字不差 */
+static void 解析主题数值(TUI *t, const char *k, const char *v) {
+        if (!strcmp(k, "思考显示")) {
+            if (!strcmp(v, "状态行")) t->theme.思考显示 = 思考状态行;
+            else if (!strcmp(v, "关闭")) t->theme.思考显示 = 思考关闭;
+            else t->theme.思考显示 = 思考滚动正文;
+        }
+        else if (!strcmp(k, "数字单位")) {
+            if (!strcmp(v, "auto") || !strcmp(v, "K") || !strcmp(v, "M"))
+                抄(t->theme.数字单位, sizeof(t->theme.数字单位), v);
+            else log_debug("界面.txt 数字单位只支持 auto/K/M，已用默认");
+        }
+        else if (!strcmp(k, "续行缩进")) {
+            if (!strcmp(v, "前缀") || !strcmp(v, "prefix")) t->theme.续行缩进模式 = 1;
+            else if (!strcmp(v, "顶格") || !strcmp(v, "none") || !strcmp(v, "0")) t->theme.续行缩进模式 = 0;
+            else {
+                int n = atoi(v);
+                if (n < 0) n = 0;
+                if (n > 8) n = 8;
+                t->theme.续行缩进模式 = 2;
+                t->theme.续行缩进列 = n;
+            }
+        }
+        else if (!strcmp(k, "输入边框")) {
+            /* 快捷方式，等价于同时设三个开关；写在三个开关后面会覆盖它们 */
+            if (!strcmp(v, "none")) {
+                t->theme.输入竖线 = 0; t->theme.输入上边框 = 0; t->theme.输入下边框 = 0;
+            } else if (!strcmp(v, "rule")) {
+                t->theme.输入竖线 = 0; t->theme.输入上边框 = 0; t->theme.输入下边框 = 1;
+            } else if (!strcmp(v, "box") || !strcmp(v, "round") || !strcmp(v, "double")) {
+                t->theme.输入竖线 = 1; t->theme.输入上边框 = 1; t->theme.输入下边框 = 1;
+            } else if (!strcmp(v, "auto")) {
+                /* 跟随面板，不改 */
+            } else {
+                log_debug("界面.txt 输入边框只支持 auto/box/round/double/rule/none");
+            }
+        }
+}
+
 static void 载入主题(TUI *t) {
     主题默认(&t->theme);
 
@@ -1482,119 +1626,7 @@ static void 载入主题(TUI *t) {
         v = str_trim_inplace(v);
         if (!*v) continue;
 
-        if      (!strcmp(k, "用户色"))  设颜色(t->theme.用户, sizeof(t->theme.用户), k, v, "36");
-        else if (!strcmp(k, "AI色"))    设颜色(t->theme.AI, sizeof(t->theme.AI), k, v, "32");
-        else if (!strcmp(k, "工具色"))  设颜色(t->theme.工具, sizeof(t->theme.工具), k, v, "33");
-        else if (!strcmp(k, "系统色"))  设颜色(t->theme.系统, sizeof(t->theme.系统), k, v, "90");
-        else if (!strcmp(k, "思考色"))  设颜色(t->theme.思考, sizeof(t->theme.思考), k, v, "90");
-        else if (!strcmp(k, "横线色"))  设颜色(t->theme.横线, sizeof(t->theme.横线), k, v, "90");
-        else if (!strcmp(k, "状态栏"))  设颜色(t->theme.状态栏, sizeof(t->theme.状态栏), k, v, "1;97;48;5;236");
-        else if (!strcmp(k, "指标栏"))  设颜色(t->theme.指标栏, sizeof(t->theme.指标栏), k, v, "90;48;5;236");
-        else if (!strcmp(k, "强调色"))  设颜色(t->theme.强调, sizeof(t->theme.强调), k, v, "96");
-        else if (!strcmp(k, "输入色"))  设颜色(t->theme.输入, sizeof(t->theme.输入), k, v, "96");
-
-        else if (!strcmp(k, "分隔线开关")) t->theme.分隔线开关 = config_parse_bool(v, t->theme.分隔线开关);
-        else if (!strcmp(k, "用户分隔"))   抄(t->theme.用户分隔, sizeof(t->theme.用户分隔), v);
-        else if (!strcmp(k, "AI分隔"))     抄(t->theme.AI分隔, sizeof(t->theme.AI分隔), v);
-        else if (!strcmp(k, "分隔线字符")) 抄(t->theme.分隔线字符, sizeof(t->theme.分隔线字符), v);
-        else if (!strcmp(k, "分隔线宽度")) 抄(t->theme.分隔线宽度, sizeof(t->theme.分隔线宽度), v);
-
-        else if (!strcmp(k, "输入前缀")) 抄(t->theme.输入前缀, sizeof(t->theme.输入前缀), v);
-        else if (!strcmp(k, "输入提示")) 抄(t->theme.输入提示, sizeof(t->theme.输入提示), v);
-        else if (!strcmp(k, "插话提示")) 抄(t->theme.插话提示, sizeof(t->theme.插话提示), v);
-
-        else if (!strcmp(k, "就绪文案")) 抄(t->theme.就绪文案, sizeof(t->theme.就绪文案), v);
-        else if (!strcmp(k, "中断文案")) 抄(t->theme.中断文案, sizeof(t->theme.中断文案), v);
-        else if (!strcmp(k, "状态栏开关")) t->theme.状态栏开关 = config_parse_bool(v, t->theme.状态栏开关);
-        else if (!strcmp(k, "指标栏开关")) t->theme.指标栏开关 = config_parse_bool(v, t->theme.指标栏开关);
-
-        else if (!strcmp(k, "思考显示")) {
-            if (!strcmp(v, "状态行")) t->theme.思考显示 = 思考状态行;
-            else if (!strcmp(v, "关闭")) t->theme.思考显示 = 思考关闭;
-            else t->theme.思考显示 = 思考滚动正文;
-        }
-        else if (!strcmp(k, "思考中文案")) 抄(t->theme.思考中, sizeof(t->theme.思考中), v);
-        else if (!strcmp(k, "思考完成文案")) 抄(t->theme.思考完成, sizeof(t->theme.思考完成), v);
-
-        else if (!strcmp(k, "指标栏显示")) 抄(t->theme.指标显示, sizeof(t->theme.指标显示), v);
-
-        else if (!strcmp(k, "面板标签输入")) 抄(t->theme.标签输入, sizeof(t->theme.标签输入), v);
-        else if (!strcmp(k, "面板标签状态")) 抄(t->theme.标签状态, sizeof(t->theme.标签状态), v);
-        else if (!strcmp(k, "面板标签指标")) 抄(t->theme.标签指标, sizeof(t->theme.标签指标), v);
-
-        else if (!strcmp(k, "状态栏格式")) 抄(t->theme.状态栏格式, sizeof(t->theme.状态栏格式), v);
-        else if (!strcmp(k, "数字单位")) {
-            if (!strcmp(v, "auto") || !strcmp(v, "K") || !strcmp(v, "M"))
-                抄(t->theme.数字单位, sizeof(t->theme.数字单位), v);
-            else log_debug("界面.txt 数字单位只支持 auto/K/M，已用默认");
-        }
-        else if (!strcmp(k, "命令排队文案")) 抄(t->theme.命令排队文案, sizeof(t->theme.命令排队文案), v);
-
-        else if (!strcmp(k, "面板左上")) 抄(t->theme.面板左上, sizeof(t->theme.面板左上), v);
-        else if (!strcmp(k, "面板右上")) 抄(t->theme.面板右上, sizeof(t->theme.面板右上), v);
-        else if (!strcmp(k, "面板左下")) 抄(t->theme.面板左下, sizeof(t->theme.面板左下), v);
-        else if (!strcmp(k, "面板右下")) 抄(t->theme.面板右下, sizeof(t->theme.面板右下), v);
-        else if (!strcmp(k, "面板横线")) 抄(t->theme.面板横线, sizeof(t->theme.面板横线), v);
-        else if (!strcmp(k, "面板竖线")) 抄(t->theme.面板竖线, sizeof(t->theme.面板竖线), v);
-        else if (!strcmp(k, "面板左中")) 抄(t->theme.面板左中, sizeof(t->theme.面板左中), v);
-        else if (!strcmp(k, "面板右中")) 抄(t->theme.面板右中, sizeof(t->theme.面板右中), v);
-
-        else if (!strcmp(k, "左边距")) { t->theme.左边距 = atoi(v); if (t->theme.左边距 < 0) t->theme.左边距 = 0; if (t->theme.左边距 > 8) t->theme.左边距 = 8; }
-        else if (!strcmp(k, "右边距")) { t->theme.右边距 = atoi(v); if (t->theme.右边距 < 0) t->theme.右边距 = 0; if (t->theme.右边距 > 8) t->theme.右边距 = 8; }
-        else if (!strcmp(k, "消息间隔行")) t->theme.消息间隔行 = config_parse_bool(v, t->theme.消息间隔行);
-        else if (!strcmp(k, "续行缩进")) {
-            if (!strcmp(v, "前缀") || !strcmp(v, "prefix")) t->theme.续行缩进模式 = 1;
-            else if (!strcmp(v, "顶格") || !strcmp(v, "none") || !strcmp(v, "0")) t->theme.续行缩进模式 = 0;
-            else {
-                int n = atoi(v);
-                if (n < 0) n = 0;
-                if (n > 8) n = 8;
-                t->theme.续行缩进模式 = 2;
-                t->theme.续行缩进列 = n;
-            }
-        }
-        else if (!strcmp(k, "剥markdown")) t->theme.剥markdown = config_parse_bool(v, t->theme.剥markdown);
-        else if (!strcmp(k, "窄屏收缩顺序")) 抄(t->theme.窄屏收缩顺序, sizeof(t->theme.窄屏收缩顺序), v);
-
-        else if (!strcmp(k, "输入边框")) {
-            /* 快捷方式，等价于同时设三个开关；写在三个开关后面会覆盖它们 */
-            if (!strcmp(v, "none")) {
-                t->theme.输入竖线 = 0; t->theme.输入上边框 = 0; t->theme.输入下边框 = 0;
-            } else if (!strcmp(v, "rule")) {
-                t->theme.输入竖线 = 0; t->theme.输入上边框 = 0; t->theme.输入下边框 = 1;
-            } else if (!strcmp(v, "box") || !strcmp(v, "round") || !strcmp(v, "double")) {
-                t->theme.输入竖线 = 1; t->theme.输入上边框 = 1; t->theme.输入下边框 = 1;
-            } else if (!strcmp(v, "auto")) {
-                /* 跟随面板，不改 */
-            } else {
-                log_debug("界面.txt 输入边框只支持 auto/box/round/double/rule/none");
-            }
-        }
-        else if (!strcmp(k, "输入竖线")) t->theme.输入竖线 = config_parse_bool(v, t->theme.输入竖线);
-        else if (!strcmp(k, "输入上边框")) t->theme.输入上边框 = config_parse_bool(v, t->theme.输入上边框);
-        else if (!strcmp(k, "输入下边框")) t->theme.输入下边框 = config_parse_bool(v, t->theme.输入下边框);
-
-        /* 9.1.6：等回复时的提示，写成「秒数|文案」，一行一条 */
-        else if (!strncmp(k, "等提示", strlen("等提示")) && k[strlen("等提示")] >= '1' && k[strlen("等提示")] <= '4' && k[strlen("等提示") + 1] == '\0') {
-            int i = k[strlen("等提示")] - '1';
-            char *竖 = strchr(v, '|');
-            if (竖) {
-                *竖 = '\0';
-                char *秒文 = str_trim_inplace(v);
-                int 秒 = atoi(秒文);
-                if (秒 > 0 && 秒 <= 3600) t->theme.等阈值[i] = 秒;
-                char *文案 = str_trim_inplace(竖 + 1);
-                抄(t->theme.等提示[i], sizeof(t->theme.等提示[i]), 文案);
-            } else {
-                log_debug("界面.txt 等提示要写成「秒数|文案」");
-            }
-        }
-        else if (!strcmp(k, "会话条数")) {
-            int n = atoi(v);
-            if (n < 1) n = 1;
-            if (n > 会话上限) n = 会话上限;
-            t->theme.会话条数 = n;
-        }
+        if (!解析主题行(t, k, v)) 解析主题数值(t, k, v);
     }
     free(content);
 }
@@ -2165,7 +2197,8 @@ static void 提交插话(TUI *t, char *文字) {
         size_t 新长 = strlen(文字);
         char *合 = realloc(t->排队[t->排队数 - 1], 旧长 + 新长 + 2);
         if (合) {
-            int 用空格 = 旧长 > 0 && 文字[0] != ' ' && t->排队[t->排队数 - 1][旧长 - 1] != ' ';
+            /* realloc 之后旧块已释放，判空格要看新块 合，不能再看 t->排队[...] */
+            int 用空格 = 旧长 > 0 && 文字[0] != ' ' && 合[旧长 - 1] != ' ';
             if (用空格) 合[旧长++] = ' ';
             memcpy(合 + 旧长, 文字, 新长 + 1);
             t->排队[t->排队数 - 1] = 合;
@@ -2747,11 +2780,20 @@ static void 开始请求(TUI *t) {
 }
 
 /* 找最新的一张图片：用户不给路径时用。 */
-static char *最新图片(void) {
-    static const char *目录[] = {
+static char *最新图片(const char *工作区) {
+    /* 系统相册目录写死；工作区里的 03-临时 跟着 cfg->workspace 走 */
+    static const char *固定目录[] = {
         "/sdcard/DCIM/Screenshots", "/sdcard/Pictures/Screenshots",
-        "/sdcard/Pictures", "/sdcard/Download", "/sdcard/MXY/03-临时", NULL
+        "/sdcard/Pictures", "/sdcard/Download", NULL
     };
+    char 临时目录[MAX_PATH_LEN];
+    snprintf(临时目录, sizeof(临时目录), "%s/03-临时",
+             工作区 && *工作区 ? 工作区 : MXY_DEFAULT_WORKSPACE);
+    const char *目录[6];
+    int 目录数 = 0;
+    for (int i = 0; 固定目录[i]; i++) 目录[目录数++] = 固定目录[i];
+    目录[目录数++] = 临时目录;
+    目录[目录数] = NULL;
     const char *后缀[] = {".png", ".jpg", ".jpeg", ".webp", ".gif", NULL};
     char *best = NULL;
     long best_t = 0;
@@ -2775,7 +2817,7 @@ static char *最新图片(void) {
 }
 
 static void 附加图片(TUI *t, const char *arg) {
-    char *path = *arg ? str_dup(arg) : 最新图片();
+    char *path = *arg ? str_dup(arg) : 最新图片(t->cfg ? t->cfg->workspace : NULL);
     if (!path) {
         加折行(t, "", "系统: 没找到图片。用法 /img 图片路径，例如 /img /sdcard/DCIM/Screenshots/a.jpg", COL_SYS);
         重绘(t);
@@ -3159,7 +3201,10 @@ static void 追加输入(TUI *t, const char *s, size_t n) {
     /* 9.1.5 兜底闸：非法 UTF-8 字节一律丢掉，既不显示也不发出去 */
     {
         char 干净[8192];
-        size_t 留 = 只留合法utf8(s, n, 干净);
+        /* 只留合法utf8 不知道 dst 多大，这里显式给它上界（调用方的 n 现在都 < 8191，
+           但别再靠调用方自觉） */
+        size_t 输入长 = n < sizeof(干净) ? n : sizeof(干净) - 1;
+        size_t 留 = 只留合法utf8(s, 输入长, 干净);
         if (留 == 0) return;
         /* 9.1.6：插在光标位置，不是永远追加到末尾 */
         if (t->input_pos < 0) t->input_pos = 0;
@@ -3237,72 +3282,208 @@ static void 提交输入_内(TUI *t, int 自动续) {
 }
 
 /* 处理一个按键；返回 1 = 退出（原来那句 break） */
-static int 处理按键(TUI *t, const char *ch, int n) {
-    /* 会话选择器优先吃掉按键 */
-    if (t->选会话) {
-        if (n == 1 && (ch[0] == '\r' || ch[0] == '\n')) {
-            if (t->会话条数 > 0) {
-                char id[80];
-                snprintf(id, sizeof(id), "%s", t->会话sid[t->会话选中]);
-                t->选会话 = 0;
-                打开会话ID(t, id);
-            }
-            重绘(t);
-            return 0;
-        }
-        if (n == 1 && ch[0] == 0x1b) {
+/* 按键分派拆成四段：返回 -1 = 不归我，0 = 已处理，1 = 退出 */
+
+static int 选会话按键(TUI *t, const char *ch, int n) {
+    if (!t->选会话) return -1;
+
+    if (n == 1 && (ch[0] == '\r' || ch[0] == '\n')) {
+        if (t->会话条数 > 0) {
+            char id[80];
+            snprintf(id, sizeof(id), "%s", t->会话sid[t->会话选中]);
             t->选会话 = 0;
-            snprintf(t->state, sizeof(t->state), "就绪");
-            重绘(t);
-            return 0;
+            打开会话ID(t, id);
         }
-        if (n == 1 && ch[0] == 0x03) { t->退出 = 1; return 1; }
-        /* 9.1.6：d = 删掉当前选中的那条会话（列表里编号看得见，不再问一遍） */
-        if (n == 1 && (ch[0] == 'd' || ch[0] == 'D')) {
-            if (t->会话条数 > 0 && t->会话sid[t->会话选中][0]) {
-                char 名[80];
-                snprintf(名, sizeof(名), "%s", t->会话sid[t->会话选中]);
-                if (memory_delete_session(t->cfg, 名) == 0) {
-                    /* 当前这条如果正开着，会话对象已经没了，别继续挂在上面 */
-                    if (!strcmp(t->sess->sid, 名)) session_reset(t->sess);
-                    snprintf(t->state, sizeof(t->state), "已删除会话 %s", 名);
-                    显示历史(t);
-                } else {
-                    snprintf(t->state, sizeof(t->state), "删除失败：%s", 名);
-                    重绘(t);
-                }
+        重绘(t);
+        return 0;
+    }
+    if (n == 1 && ch[0] == 0x1b) {
+        t->选会话 = 0;
+        snprintf(t->state, sizeof(t->state), "就绪");
+        重绘(t);
+        return 0;
+    }
+    if (n == 1 && ch[0] == 0x03) { t->退出 = 1; return 1; }
+    /* 9.1.6：d = 删掉当前选中的那条会话（列表里编号看得见，不再问一遍） */
+    if (n == 1 && (ch[0] == 'd' || ch[0] == 'D')) {
+        if (t->会话条数 > 0 && t->会话sid[t->会话选中][0]) {
+            char 名[80];
+            snprintf(名, sizeof(名), "%s", t->会话sid[t->会话选中]);
+            if (memory_delete_session(t->cfg, 名) == 0) {
+                /* 当前这条如果正开着，会话对象已经没了，别继续挂在上面 */
+                if (!strcmp(t->sess->sid, 名)) session_reset(t->sess);
+                snprintf(t->state, sizeof(t->state), "已删除会话 %s", 名);
+                显示历史(t);
+            } else {
+                snprintf(t->state, sizeof(t->state), "删除失败：%s", 名);
+                重绘(t);
             }
-            return 0;
-        }
-        if (n >= 3 && ch[0] == 0x1b && ch[1] == '[') {
-            const char *k = ch + 2;
-            if (!strcmp(k, "A") && t->会话选中 > 0) t->会话选中--;
-            else if (!strcmp(k, "B") && t->会话选中 + 1 < t->会话条数) t->会话选中++;
-            重绘(t);
-            return 0;
         }
         return 0;
     }
-
-    if (n == 1 && ch[0] == 0x03) { t->退出 = 1; return 1; }
-
-    if (n == 1 && ch[0] == 0x1b) {
-        /* 正在等自动发送：ESC 只取消等待，内容还在输入框里 */
-        if (t->待发至 > 0) {
-            t->待发至 = 0;
-            snprintf(t->state, sizeof(t->state), "已取消自动发送，内容还在输入框");
-            重绘(t);
-            return 0;
-        }
-        /* 正在数据视图：ESC 只返回对话，不打断请求 */
-        if (t->看日志) {
-            t->看日志 = 0;
-            重绘(t);
-            return 0;
-        }
-        g_llm_abort = 1;
-        snprintf(t->state, sizeof(t->state), "已中断");
+    if (n >= 3 && ch[0] == 0x1b && ch[1] == '[') {
+        const char *k = ch + 2;
+        if (!strcmp(k, "A") && t->会话选中 > 0) t->会话选中--;
+        else if (!strcmp(k, "B") && t->会话选中 + 1 < t->会话条数) t->会话选中++;
         重绘(t);
+        return 0;
+    }
+    return 0;
+}
+
+/* ESC 单按（三态）：取消待发 / 退出数据视图 / 中断请求。
+ * 从 转义序列按键 拆出来的，逻辑一字未改。 */
+static void 转义序列按键_ESC(TUI *t) {
+    /* 正在等自动发送：ESC 只取消等待，内容还在输入框里 */
+    if (t->待发至 > 0) {
+        t->待发至 = 0;
+        snprintf(t->state, sizeof(t->state), "已取消自动发送，内容还在输入框");
+        重绘(t);
+        return;
+    }
+    /* 正在数据视图：ESC 只返回对话，不打断请求 */
+    if (t->看日志) {
+        t->看日志 = 0;
+        重绘(t);
+        return;
+    }
+    g_llm_abort = 1;
+    snprintf(t->state, sizeof(t->state), "已中断");
+    重绘(t);
+    return;
+}
+
+/* 括号粘贴：ESC[200~ …… ESC[201~ 之间的字节全当正文，回车只算换行。
+ * 从 转义序列按键 拆出来的，逻辑一字未改。 */
+static void 转义序列按键_粘贴(TUI *t) {
+    int 越界 = 0;
+    for (;;) {
+        unsigned char c = 0;
+        ssize_t r;
+        do { r = read(STDIN_FILENO, &c, 1); } while (r < 0 && errno == EINTR);
+        if (r <= 0) break;
+        if (c == 0x1b) {
+            /* 可能是结束标记 ESC[201~ */
+            unsigned char tail[5];
+            int m = 0;
+            while (m < 5) {
+                fd_set fds;
+                struct timeval tv = {0, 20000};
+                FD_ZERO(&fds);
+                FD_SET(STDIN_FILENO, &fds);
+                if (select(STDIN_FILENO + 1, &fds, NULL, NULL, &tv) <= 0) break;
+                if (read(STDIN_FILENO, &tail[m], 1) != 1) break;
+                m++;
+            }
+            if (m == 5 && tail[0] == '[' && !strncmp((char *)tail + 1, "201~", 4)) break;
+            /* 不是结束符：把 ESC 和后续字节当正文 */
+            追加输入(t, " ", 1);
+            for (int i = 0; i < m; i++) 追加输入(t, (char *)&tail[i], 1);
+            continue;
+        }
+        if (c == '\r' || c == '\n') {
+            /* CRLF 只算一个换行，别变成空两行 */
+            static int 上个是回车 = 0;
+            if (c == '\n' && 上个是回车) { 上个是回车 = 0; continue; }
+            上个是回车 = (c == '\r');
+            追加输入(t, "\n", 1);
+            continue;
+        }
+        if (c == '\t') { 追加输入(t, "\t", 1); continue; }
+        if (c < 0x20) continue;
+        {
+            /* 9.1.5：粘贴也按字符攒够再入缓冲，不留半截汉字 */
+            char 一个[8] = {0};
+            if (c < 0x80) { 拼字复位(); 一个[0] = (char)c; 一个[1] = '\0'; }
+            else if (拼utf8(c, 一个) <= 0) continue;
+            追加输入(t, 一个, strlen(一个));
+        }
+        if (t->input_len >= (int)sizeof(t->input) - 2) { 越界 = 1; break; }
+    }
+    snprintf(t->state, sizeof(t->state), "%s",
+             越界 ? "粘贴内容太长，已截到 8K" : t->theme.就绪文案);
+    重绘(t);
+    return;
+}
+
+/* 光标：ESC[D=← / ESC[C=→。认了返回 1，不是光标键返回 0。
+ * 从 转义序列按键 拆出来的，逻辑一字未改。 */
+static int 转义序列按键_光标(TUI *t, const char *k) {
+    if (!strcmp(k, "D")) {
+        if (t->input_pos > 0) t->input_pos = 前一字符起(t, t->input_pos);
+        重绘输入(t);
+        return 1;
+    }
+    if (!strcmp(k, "C")) {
+        if (t->input_pos < t->input_len) t->input_pos = 后一字符末(t, t->input_pos);
+        重绘输入(t);
+        return 1;
+    }
+    return 0;
+}
+
+/* 滚动：↑↓ PgUp PgDn Home End；看日志时滚日志，否则滚对话区。
+ * 认了返回 1，不认识返回 0。从 转义序列按键 拆出来的，逻辑一字未改。 */
+static int 转义序列按键_滚动(TUI *t, const char *k) {
+    int 页 = t->chat_h > 1 ? t->chat_h - 1 : 1;
+
+    /* 9.1.9：↑↓ 只滚对话，不再调输入历史（Termux 在 alt screen 里
+       手指一抹就是几十个 ESC[A，会把以前说过的话灌进输入框再发出去）。
+       调历史改到 Ctrl+P / Ctrl+N。 */
+    if (!strcmp(k, "A")) {
+        if (t->看日志) {
+            t->日志滚动++;
+            if (t->日志滚动 > t->日志行数) t->日志滚动 = t->日志行数;
+        } else if (t->scroll < t->line_count) t->scroll++;
+        重绘(t);
+        return 1;
+    }
+    if (!strcmp(k, "B")) {
+        if (t->看日志) {
+            t->日志滚动--;
+            if (t->日志滚动 < 0) t->日志滚动 = 0;
+        } else if (t->scroll > 0) t->scroll--;
+        重绘(t);
+        return 1;
+    }
+    if (!strcmp(k, "5~")) {
+        if (t->看日志) {
+            t->日志滚动 += 页;
+            if (t->日志滚动 > t->日志行数) t->日志滚动 = t->日志行数;
+        } else {
+            t->scroll += 页;
+            if (t->scroll > t->line_count) t->scroll = t->line_count;
+        }
+        重绘(t);
+        return 1;
+    }
+    if (!strcmp(k, "6~")) {
+        if (t->看日志) {
+            t->日志滚动 -= 页;
+            if (t->日志滚动 < 0) t->日志滚动 = 0;
+        } else {
+            t->scroll -= 页;
+            if (t->scroll < 0) t->scroll = 0;
+        }
+        重绘(t);
+        return 1;
+    }
+    if (!strcmp(k, "H")) {
+        t->scroll = t->line_count;
+        重绘(t);
+        return 1;
+    }
+    if (!strcmp(k, "F")) {
+        t->scroll = 0;
+        重绘(t);
+        return 1;
+    }
+    return 0;
+}
+
+static int 转义序列按键(TUI *t, const char *ch, int n) {
+    if (n == 1 && ch[0] == 0x1b) {
+        转义序列按键_ESC(t);
         return 0;
     }
 
@@ -3312,117 +3493,22 @@ static int 处理按键(TUI *t, const char *ch, int n) {
      * 这样粘一大段带换行的文字就是“一次输入一条消息”。
      */
     if (n >= 6 && ch[0] == 0x1b && ch[1] == '[' && !strncmp(ch + 2, "200~", 4)) {
-        int 越界 = 0;
-        for (;;) {
-            unsigned char c = 0;
-            ssize_t r;
-            do { r = read(STDIN_FILENO, &c, 1); } while (r < 0 && errno == EINTR);
-            if (r <= 0) break;
-            if (c == 0x1b) {
-                /* 可能是结束标记 ESC[201~ */
-                unsigned char tail[5];
-                int m = 0;
-                while (m < 5) {
-                    fd_set fds;
-                    struct timeval tv = {0, 20000};
-                    FD_ZERO(&fds);
-                    FD_SET(STDIN_FILENO, &fds);
-                    if (select(STDIN_FILENO + 1, &fds, NULL, NULL, &tv) <= 0) break;
-                    if (read(STDIN_FILENO, &tail[m], 1) != 1) break;
-                    m++;
-                }
-                if (m == 5 && tail[0] == '[' && !strncmp((char *)tail + 1, "201~", 4)) break;
-                /* 不是结束符：把 ESC 和后续字节当正文 */
-                追加输入(t, " ", 1);
-                for (int i = 0; i < m; i++) 追加输入(t, (char *)&tail[i], 1);
-                continue;
-            }
-            if (c == '\r' || c == '\n') {
-                /* CRLF 只算一个换行，别变成空两行 */
-                static int 上个是回车 = 0;
-                if (c == '\n' && 上个是回车) { 上个是回车 = 0; continue; }
-                上个是回车 = (c == '\r');
-                追加输入(t, "\n", 1);
-                continue;
-            }
-            if (c == '\t') { 追加输入(t, "\t", 1); continue; }
-            if (c < 0x20) continue;
-            {
-                /* 9.1.5：粘贴也按字符攒够再入缓冲，不留半截汉字 */
-                char 一个[8] = {0};
-                if (c < 0x80) { 拼字复位(); 一个[0] = (char)c; 一个[1] = '\0'; }
-                else if (拼utf8(c, 一个) <= 0) continue;
-                追加输入(t, 一个, strlen(一个));
-            }
-            if (t->input_len >= (int)sizeof(t->input) - 2) { 越界 = 1; break; }
-        }
-        snprintf(t->state, sizeof(t->state), "%s",
-                 越界 ? "粘贴内容太长，已截到 8K" : t->theme.就绪文案);
-        重绘(t);
+        转义序列按键_粘贴(t);
         return 0;
     }
 
     if (n >= 3 && ch[0] == 0x1b && ch[1] == '[') {
         const char *k = ch + 2;
         /* 9.1.6 光标：ESC[D=← / ESC[C=→ */
-        if (!strcmp(k, "D")) {
-            if (t->input_pos > 0) t->input_pos = 前一字符起(t, t->input_pos);
-            重绘输入(t);
-            return 0;
-        } else if (!strcmp(k, "C")) {
-            if (t->input_pos < t->input_len) t->input_pos = 后一字符末(t, t->input_pos);
-            重绘输入(t);
-            return 0;
-        }
-        if (!strcmp(k, "A")) {
-            /* 9.1.9：↑↓ 只滚对话，不再调输入历史（Termux 在 alt screen 里
-               手指一抹就是几十个 ESC[A，会把以前说过的话灌进输入框再发出去）。
-               调历史改到 Ctrl+P / Ctrl+N。 */
-            if (t->看日志) {
-                t->日志滚动++;
-                if (t->日志滚动 > t->日志行数) t->日志滚动 = t->日志行数;
-            } else if (t->scroll < t->line_count) t->scroll++;
-            重绘(t);
-        } else if (!strcmp(k, "B")) {
-            if (t->看日志) {
-                t->日志滚动--;
-                if (t->日志滚动 < 0) t->日志滚动 = 0;
-            } else if (t->scroll > 0) t->scroll--;
-            重绘(t);
-        } else if (!strcmp(k, "5~")) {
-            if (t->看日志) {
-                t->日志滚动 += t->chat_h > 1 ? t->chat_h - 1 : 1;
-                if (t->日志滚动 > t->日志行数) t->日志滚动 = t->日志行数;
-            } else {
-                t->scroll += t->chat_h > 1 ? t->chat_h - 1 : 1;
-                if (t->scroll > t->line_count) t->scroll = t->line_count;
-            }
-            重绘(t);
-        } else if (!strcmp(k, "6~")) {
-            if (t->看日志) {
-                t->日志滚动 -= t->chat_h > 1 ? t->chat_h - 1 : 1;
-                if (t->日志滚动 < 0) t->日志滚动 = 0;
-            } else {
-                t->scroll -= t->chat_h > 1 ? t->chat_h - 1 : 1;
-                if (t->scroll < 0) t->scroll = 0;
-            }
-            重绘(t);
-        } else if (!strcmp(k, "H")) {
-            t->scroll = t->line_count;
-            重绘(t);
-        } else if (!strcmp(k, "F")) {
-            t->scroll = 0;
-            重绘(t);
-        }
+        if (转义序列按键_光标(t, k)) return 0;
+        if (转义序列按键_滚动(t, k)) return 0;
         return 0;
     }
-
-    if (n == 1 && ch[0] == '\t') {
-        切换视图(t);
-        return 0;
-    }
+    return -1;
+}
 
 
+static int 行编辑按键(TUI *t, const char *ch, int n) {
     /* 9.1.9：Ctrl+P / Ctrl+N 调输入历史（readline 传统键位），替掉原来的 ↑↓ */
     if (n == 1 && (ch[0] == 0x10 || ch[0] == 0x0e)) {
         if (ch[0] == 0x10) 翻输入历史(t, -1);
@@ -3443,6 +3529,23 @@ static int 处理按键(TUI *t, const char *ch, int n) {
         return 0;
     }
 
+    if (n == 1 && (ch[0] == 0x7f || ch[0] == 0x08)) {
+        /* 9.1.6：删光标前那个字符，不是末尾 */
+        if (t->input_pos > 0) {
+            删光标前一字符(t);
+            重绘(t);
+        }
+        return 0;
+    }
+
+    if (n >= 1 && (unsigned char)ch[0] >= 0x20) {
+        追加输入(t, ch, (size_t)n);
+        return 0;
+    }
+    return -1;
+}
+
+static int 提交或回车(TUI *t, const char *ch, int n) {
     if (n == 1 && ch[0] == '\r') {
         if (t->input_len == 0) return 0;
 
@@ -3472,21 +3575,32 @@ static int 处理按键(TUI *t, const char *ch, int n) {
         追加输入(t, " ", 1);
         return 0;
     }
+    return -1;
+}
 
+static int 处理按键(TUI *t, const char *ch, int n) {
+    int r;
 
-    if (n == 1 && (ch[0] == 0x7f || ch[0] == 0x08)) {
-        /* 9.1.6：删光标前那个字符，不是末尾 */
-        if (t->input_pos > 0) {
-            删光标前一字符(t);
-            重绘(t);
-        }
+    /* 会话选择器优先吃掉按键 */
+    r = 选会话按键(t, ch, n);
+    if (r >= 0) return r;
+
+    if (n == 1 && ch[0] == 0x03) { t->退出 = 1; return 1; }
+
+    r = 转义序列按键(t, ch, n);
+    if (r >= 0) return r;
+
+    r = 行编辑按键(t, ch, n);
+    if (r >= 0) return r;
+
+    if (n == 1 && ch[0] == '\t') {
+        切换视图(t);
         return 0;
     }
 
-    if (n >= 1 && (unsigned char)ch[0] >= 0x20) {
-        追加输入(t, ch, (size_t)n);
-        return 0;
-    }
+    r = 提交或回车(t, ch, n);
+    if (r >= 0) return r;
+
     return 0;
 }
 
@@ -3592,7 +3706,12 @@ int ui_run(UI *ui) {
     char head[512];
     snprintf(head, sizeof(head), "MXY %s · 工作区 %s", MXY_VERSION, t->cfg->workspace);
     加折行(t, "", head, COL_SYS);
-    加折行(t, "", "输入 /help 看命令 · PgUp/PgDn 翻页 · Ctrl+P 调上一条输入 · Tab 切数据视图 · 思考中可直接打字插话 · Esc 中断 · Ctrl+C 退出", COL_SYS);
+    /* 9.1.14：12×41 这种窄屏上，长横幅折成 5 行会把首屏挤满，
+       连「输入 /help」都被挤出屏幕，所以矮屏只打一行短的 */
+    if (t->rows < 14 || t->cols < 44)
+        加折行(t, "", "输入 /help 看命令 · Esc 中断", COL_SYS);
+    else
+        加折行(t, "", "输入 /help 看命令 · PgUp/PgDn 翻页 · Ctrl+P 调上一条输入 · Tab 切数据视图 · 思考中可直接打字插话 · Esc 中断 · Ctrl+C 退出", COL_SYS);
 
     重绘(t);
 

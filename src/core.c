@@ -33,6 +33,7 @@
 #include <unistd.h>
 #include <sys/wait.h>
 #include <signal.h>
+#include <fnmatch.h>
 
 
 static int 预算tokens(const Config *c);
@@ -69,11 +70,69 @@ static int g_readonly = 0;
 void core_set_readonly(int on) { g_readonly = on ? 1 : 0; }
 int  core_readonly(void) { return g_readonly; }
 
+/* ============================================================
+ * 工具特性表（9.1.14）
+ *
+ * 以前同一个工具名在 5 个地方各分一次叉：只读白名单、防注入闸、
+ * 确认闸、确认类型、execute_tool 特殊派发 —— 加一个工具要改 5 处。
+ * 现在集中成这一张表，四处判定都改成查表；表里每行的取值逐字照抄
+ * 改前那些 if/else 分支，不增不减。
+ * 表里没有的名字按最保守走：不在只读白名单、不跳确认。
+ * ============================================================ */
+typedef enum {
+    确认_通用 = 0,      /* 落到函数尾部：side_effect 要问，其余也问 */
+    确认_不用问,        /* 只读类 / 工具包管理 */
+    确认_按技能动作,    /* 管理技能：list 不问，别的问 */
+    确认_按手机动作,    /* 手机：notify / clipboard_get / battery 不问 */
+    确认_按命令,        /* 执行命令：看 SHELL_CONFIRM 与是否纯只读 */
+    确认_按文件开关,    /* 写文件 / 改文件：看 TOOL_CONFIRM */
+} 确认类别;
+
+typedef enum {
+    派发_普通 = 0,
+    派发_工具包管理,
+    派发_上下文管理,
+} 派发类别;
+
+typedef struct {
+    const char *name;
+    int      只读;      /* 1 = 只读模式下允许 */
+    int      防注入;    /* 1 = 防注入闸要按名字分派 */
+    确认类别  确认;
+    派发类别  派发;
+} 工具特性;
+
+static const 工具特性 g_工具特性[] = {
+    /*  名字          只读 防注入  确认            派发 */
+    { "读文件",       1,   1,   确认_不用问,     派发_普通 },
+    { "写文件",       0,   1,   确认_按文件开关, 派发_普通 },
+    { "改文件",       0,   1,   确认_按文件开关, 派发_普通 },
+    { "列目录",       1,   1,   确认_不用问,     派发_普通 },
+    { "搜内容",       1,   1,   确认_不用问,     派发_普通 },
+    { "执行命令",     1,   1,   确认_按命令,     派发_普通 },
+    { "跑Python",     0,   1,   确认_通用,       派发_普通 },
+    { "取网页",       1,   0,   确认_通用,       派发_普通 },
+    { "手机",         0,   0,   确认_按手机动作, 派发_普通 },
+    { "管理技能",     0,   0,   确认_按技能动作, 派发_普通 },
+    { "管理工具包",   0,   0,   确认_不用问,     派发_工具包管理 },
+    { "取工具",       0,   0,   确认_通用,       派发_普通 },
+    { "调用工具",     0,   0,   确认_通用,       派发_普通 },
+    { "自动化",       0,   0,   确认_通用,       派发_普通 },
+    { "上下文管理",   0,   0,   确认_通用,       派发_上下文管理 },
+    { "看图",         1,   1,   确认_通用,       派发_普通 },
+};
+
+static const 工具特性 *工具特性查(const char *name) {
+    if (!name) return NULL;
+    for (int i = 0; i < (int)(sizeof(g_工具特性) / sizeof(g_工具特性[0])); i++)
+        if (!strcmp(g_工具特性[i].name, name)) return &g_工具特性[i];
+    return NULL;
+}
+
 /* 只读模式下允许的工具（名字是内核本地的中文名） */
 static int 只读工具(const char *n) {
-    if (!n) return 0;
-    return !strcmp(n, "读文件") || !strcmp(n, "列目录") || !strcmp(n, "搜内容") ||
-           !strcmp(n, "取网页") || !strcmp(n, "执行命令") || !strcmp(n, "看图");
+    const 工具特性 *f = 工具特性查(n);
+    return f && f->只读;
 }
 
 /* 内核自带工具 + 已启用工具包（MCP）的工具，并成一个数组给模型 */
@@ -493,7 +552,8 @@ static void 处理钩子退出(const 钩子运行 *r, int st) {
             snprintf(path, sizeof(path), "%s/.mxy/retry.txt", h);
             char *内容 = read_file_limited(path, 4095, NULL, NULL);
             if (内容) {
-                char *第一行 = strtok(内容, "\r\n");
+                char *保存 = NULL;
+                char *第一行 = strtok_r(内容, "\r\n", &保存);
                 char *净 = 第一行 ? str_trim_inplace(第一行) : NULL;
                 if (净 && *净) snprintf(文, sizeof(文), "%s", 净);
                 free(内容);
@@ -940,7 +1000,9 @@ char *build_system_prompt(Config *cfg, Session *s) {
  * 防注入（9.0.5）
  * 模型分不清「资料」和「指令」，所以硬拒放在内核里：不看 AUTO_ALLOW，
  * 命中就直接拒绝，不弹框、不等确认。
- * 逃生门：进程环境里有 MXY_KERNEL_UNLOCK，或命令里带 MXY_KERNEL_UNLOCK=1。
+ * 逃生门只有一道：进程环境里有 MXY_KERNEL_UNLOCK（模型写不进自己进程的环境）。
+ * 9.1.17（D-01）删掉了「命令文本里带 MXY_KERNEL_UNLOCK=1 就整条放行」——
+ * 那句等于让模型自己给自己开门，凭据区、危险命令、改规则三段一起跳。
  * ============================================================ */
 
 static void 写审计日志(const char *name, const char *详情, const char *结果) {
@@ -985,19 +1047,206 @@ static void 写审计日志(const char *name, const char *详情, const char *�
     sb_free(&sb);
 }
 
+/* ============================================================
+ * 凭据区判定（9.1.17，D-02）：真实路径 + 前缀白名单
+ *
+ * 老实现是 15 个字符串逐个 strstr：`echo .ssh` 这种无辜的串也拦（太紧），
+ * 而 `/sdcard/MXY/../.aliyunoss`、`~/.aliyun*`、`.aliyu`+"noss" 照样过（太松）。
+ * 现在分四步：
+ *   1. 先把串切成词，每个词当一个路径看
+ *   2. ~ / $HOME 展开成绝对路径；存在就走 realpath，不存在就手工折叠 .. 与多斜杠
+ *   3. 按「路径段」比白名单（整段相等，不是子串）
+ *   4. 段里有通配符（* ? [）就跟白名单名跑 fnmatch
+ * 走不到路径的词（比如 API_KEY、sk-sp- 这类「值本身」），才用关键字表。
+ * ============================================================ */
+
+/* 凭据区白名单：整段相等才算命中，或按路径前缀比 */
+static const char *凭据段名[] = {
+    ".aliyunoss", ".123pan", ".jianguoyun", ".mxy-secrets",
+    ".netrc", ".git-credentials", "hosts.yml",
+    ".ssh", ".gnupg", ".config/gh",
+    NULL
+};
+
+/* 整条路径前缀（以 / 结尾的目录或精确文件） */
+static const char *凭据路径前缀[] = {
+    "/配置/config.txt",      /* 相对工作区拼出来的绝对路径，见下面拼法 */
+    NULL
+};
+
+/* 出现即算命中：这些不是文件名，是「值」 */
+static const char *凭据关键字[] = {
+    "API_KEY", "sk-sp-", "oauth_token", "DAV_PASS", "DAV_USER", NULL
+};
+
+/* 手工折叠：去掉 ./ 、多斜杠、a/../ 。返回新分配 */
+static char *路径化简(const char *in) {
+    if (!in) return NULL;
+    StrBuf sb;
+    sb_init(&sb);
+    const char *p = in;
+    int 绝对 = (*p == '/');
+    if (绝对) { sb_append_char(&sb, '/'); p++; }
+    while (*p) {
+        while (*p == '/') p++;
+        const char *t = p;
+        while (*p && *p != '/') p++;
+        size_t n = (size_t)(p - t);
+        if (n == 0) break;
+        if (n == 1 && t[0] == '.') continue;
+        if (n == 2 && t[0] == '.' && t[1] == '.') {
+            /* 回退一段，不许退过根 */
+            if (sb.len > (size_t)(绝对 ? 1 : 0)) {
+                while (sb.len > (size_t)(绝对 ? 1 : 0) && sb.data[sb.len-1] == '/') sb.len--;
+                while (sb.len > (size_t)(绝对 ? 1 : 0) && sb.data[sb.len-1] != '/') sb.len--;
+                if (sb.len > (size_t)(绝对 ? 1 : 0)) sb.len--;
+                sb.data[sb.len] = '\0';
+            }
+            continue;
+        }
+        if (sb.len > (size_t)(绝对 ? 1 : 0) && sb.data[sb.len-1] != '/') sb_append_char(&sb, '/');
+        sb_append_len(&sb, t, n);
+    }
+    if (sb.len == 0) sb_append(&sb, 绝对 ? "/" : ".");
+    return sb_take(&sb);
+}
+
+/* ~ / $HOME / $WORKSPACE 展开，再化简；存在则用 realpath */
+static char *展开成真实路径(const char *词) {
+    if (!词 || !*词) return NULL;
+    char *展 = NULL;
+    const char *home = 家目录();
+    if (!strcmp(词, "~") || !strncmp(词, "~/", 2)) {
+        if (!home) return NULL;
+        char *rest = str_dup(词[0] == '~' && 词[1] == '/' ? 词 + 2 : "");
+        char *h = str_dup(home);
+        StrBuf sb;
+        sb_init(&sb);
+        sb_append(&sb, h);
+        if (rest && *rest) { sb_append_char(&sb, '/'); sb_append(&sb, rest); }
+        free(h); free(rest);
+        char *r = 路径化简(sb.data ? sb.data : "");
+        sb_free(&sb);
+        展 = r;
+    } else if (!strncmp(词, "$HOME", 5) || !strncmp(词, "${HOME}", 7)) {
+        if (!home) return NULL;
+        const char *rest = 词[1] == '{' ? 词 + 7 : 词 + 5;
+        StrBuf sb;
+        sb_init(&sb);
+        sb_append(&sb, home);
+        if (*rest == '/') sb_append(&sb, rest);
+        char *r = 路径化简(sb.data ? sb.data : "");
+        sb_free(&sb);
+        展 = r;
+    } else {
+        展 = 路径化简(词);
+    }
+    if (!展) return NULL;
+    if (strpbrk(展, "*?[")) return 展;         /* 通配符没法 realpath，留着判 fnmatch */
+    char real[PATH_MAX];
+    if (realpath(展, real) && *real) {
+        free(展);
+        return str_dup(real);
+    }
+    return 展;
+}
+
+/* 一个路径段（不含 /）命中白名单？返回 2=精确 1=通配 0=不命中 */
+static int 段命中(const char *s, size_t n) {
+    if (s == NULL || n == 0 || n > 120) return 0;
+    char *段 = str_dup_n(s, n);          /* 不用固定栈数组，基线 char x[N] 不涨 */
+    if (!段) return 0;
+    int 通配 = strpbrk(段, "*?[") != NULL;
+    int 结果 = 0;
+    for (int i = 0; 凭据段名[i]; i++) {
+        if (通配) {
+            if (fnmatch(段, 凭据段名[i], 0) == 0) { 结果 = 1; break; }
+        } else if (!strcasecmp(段, 凭据段名[i])) {
+            结果 = 2; break;
+        }
+    }
+    free(段);
+    return 结果;
+}
+
+/* 绝对路径按白名单判：任一段命中，或整条路径落在某个前缀下面 */
+static int 路径命中(const char *绝对) {
+    if (!绝对 || !*绝对) return 0;
+    /* 段比对 */
+    const char *p = 绝对;
+    while (*p) {
+        while (*p == '/') p++;
+        const char *t = p;
+        while (*p && *p != '/') p++;
+        size_t n = (size_t)(p - t);
+        if (n && 段命中(t, n)) return 1;
+    }
+    /* 工作区里的 配置/config.txt 之类：拼上当前工作区再比一次 */
+    char 尾[MAX_PATH_LEN];
+    size_t len = strlen(绝对);
+    if (len < sizeof(尾)) {
+        memcpy(尾, 绝对, len + 1);
+        for (int i = 0; 凭据路径前缀[i]; i++) {
+            size_t n = strlen(凭据路径前缀[i]);
+            if (len >= n && !strcmp(尾 + len - n, 凭据路径前缀[i])) return 1;
+        }
+    }
+    return 0;
+}
+
+/* 这个词看着像路径吗（含 / 或 . 或 ~ 或 $ 开头） */
+static int 像路径(const char *w) {
+    if (!w || !*w) return 0;
+    if (w[0] == '~' || w[0] == '$' || w[0] == '/') return 1;
+    if (strchr(w, '/') || strchr(w, '.')) return 1;
+    return 0;
+}
+
 /* 凭据区：模型侧一律不可读、不可写 */
 static int 密钥路径(const char *s) {
     if (!s || !*s) return 0;
-    static const char *表[] = {
-        ".aliyunoss", ".123pan", ".jianguoyun", ".mxy-secrets",
-        ".config/gh", "hosts.yml", ".ssh/", ".netrc", ".git-credentials",
-        "配置/config.txt", "API_KEY", "sk-sp-", "oauth_token",
-        "DAV_PASS", "DAV_USER",
-    };
-    for (int i = 0; i < (int)(sizeof(表) / sizeof(表[0])); i++)
-        if (strstr(s, 表[i])) return 1;
-    return 0;
+    /* 1) 关键字（值本身，不是路径） */
+    for (int i = 0; 凭据关键字[i]; i++)
+        if (strstr(s, 凭据关键字[i])) return 1;
+
+    /* 2) 切成词，逐个当路径看 */
+    char *copy = str_dup(s);
+    if (!copy) return 0;
+    int 命中 = 0;
+    char *save = NULL;
+    for (char *w = strtok_r(copy, " \t\r\n;|&<>()'\"`", &save); w;
+         w = strtok_r(NULL, " \t\r\n;|&<>()'\"`", &save)) {
+        if (!*w) continue;
+        if (!像路径(w)) {
+            /* 光一个文件名也可能命中（比如 "hosts.yml"、".netrc"） */
+            size_t n = strlen(w);
+            if (段命中(w, n)) { 命中 = 1; break; }
+            /* 拆串：a=".aliyu"; b="noss" 之类拼出来的，用关键字表兜底 */
+            continue;
+        }
+        char *真 = 展开成真实路径(w);
+        if (真 && 路径命中(真)) { free(真); 命中 = 1; break; }
+        free(真);
+    }
+    /* 3) 通配符散落写法：~/.aliyun* 这类被引号连着的情况，上面分词已经覆盖；
+       这里再兜一层——整串里只要出现「凭据段名 + 通配符」就连坐 */
+    if (!命中 && strpbrk(s, "*?[")) {
+        for (int i = 0; 凭据段名[i]; i++) {
+            const char *q = s;
+            while ((q = strstr(q, 凭据段名[i])) != NULL) {
+                /* 前后紧邻通配符 → 判命中 */
+                const char *前 = q - 1, *后 = q + strlen(凭据段名[i]);
+                if ((q > s && (*前 == '*' || *前 == '?' || *前 == '[')) ||
+                    *后 == '*' || *后 == '?' || *后 == '[') { 命中 = 1; break; }
+                q += strlen(凭据段名[i]);
+            }
+            if (命中) break;
+        }
+    }
+    free(copy);
+    return 命中;
 }
+
 
 /* 捏着我脑子的文件：改它们得用户本回合亲口点名 */
 static int 需用户点名(const char *p) {
@@ -1010,15 +1259,21 @@ static int 需用户点名(const char *p) {
     return 0;
 }
 
-/* 危险清单之外再补几条「一条命令干完一整个外部脚本」的写法 */
+/* 危险清单之外再补几条「一条命令干完一整个外部脚本」的写法
+ * 9.1.17（D-06）：先过 命令规范化() 再比 —— `|  sh`（双空格）、`|$IFS sh`、
+ * `|\nsh` 都压成同一串「| sh」。 */
 static int 额外危险命令(const char *cmd) {
     if (!cmd) return 0;
     static const char *表[] = {
         "| sh", "| bash", "|sh", "|bash", "eval $(", "base64 -d", "| sudo", "/dev/tcp/",
     };
+    char *命 = 命令规范化(cmd);
+    const char *q = 命 ? 命 : cmd;
+    int 命中 = 0;
     for (int i = 0; i < (int)(sizeof(表) / sizeof(表[0])); i++)
-        if (strstr(cmd, 表[i])) return 1;
-    return 0;
+        if (strstr(q, 表[i])) { 命中 = 1; break; }
+    free(命);
+    return 命中;
 }
 
 /* 9.1.5：命令/代码里点到的那个文件名，用户本回合亲口说过就放行 */
@@ -1064,13 +1319,12 @@ static int Python写点名(const char *code) {
 }
 
 /* 返回非 NULL = 硬拒，字符串就是给模型看的话 */
-static char *防注入闸(Session *s, const char *name, cJSON *args) {
-    if (getenv("MXY_KERNEL_UNLOCK")) return NULL;
+/* 逐字沿用改前的分支主体（9.1.14 起只由 防注入闸() 在表里标了 防注入 的工具上调用） */
+static char *防注入分派(Session *s, const char *name, cJSON *args) {
     Config *cfg = s ? s->cfg : NULL;
 
     if (!strcmp(name, "执行命令")) {
         const char *cmd = arg_str(args, "command", "");
-        if (strstr(cmd, "MXY_KERNEL_UNLOCK=1")) return NULL;   /* 人工逃生门 */
         if (密钥路径(cmd))
             return str_dup("防注入硬拒：这条命令碰了凭据区，内核不让跑。真要读，请用户自己动手。");
         if (config_is_dangerous(cfg, cmd) || 额外危险命令(cmd))
@@ -1113,6 +1367,13 @@ static char *防注入闸(Session *s, const char *name, cJSON *args) {
     return NULL;
 }
 
+static char *防注入闸(Session *s, const char *name, cJSON *args) {
+    if (getenv("MXY_KERNEL_UNLOCK")) return NULL;
+    const 工具特性 *f = 工具特性查(name);
+    if (!f || !f->防注入) return NULL;
+    return 防注入分派(s, name, args);
+}
+
 /* 会动到系统本身的位置，写这些地方还是要问一句 */
 static int 敏感路径(const char *path) {
     if (!path) return 0;
@@ -1150,26 +1411,27 @@ int tool_needs_confirm(Session *s, const char *name, cJSON *args) {
         return 0;
     }
 
-    /* 只读类不需要确认 */
-    if (!strcmp(name, "读文件") || !strcmp(name, "列目录") || !strcmp(name, "搜内容")) return 0;
+    /* 9.1.14：按工具特性表分派，逐类照抄改前那段 if/else 的条件 */
+    const 工具特性 *f = 工具特性查(name);
+    switch (f ? f->确认 : 确认_通用) {
+    case 确认_不用问:
+        /* 只读类 / 工具包管理：list、disable、enable 都不问 */
+        return 0;
 
-    /* 工具包管理：list/disable 不用问，enable 也不问（不破坏数据） */
-    if (!strcmp(name, "管理工具包")) return 0;
-
-    /* 技能：list 不问，add/delete 要问 */
-    if (!strcmp(name, "管理技能")) {
+    case 确认_按技能动作: {
+        /* 技能：list 不问，add/delete 要问 */
         const char *a = arg_str(args, "action", "list");
         return strcmp(a, "list") != 0;
     }
 
-    /* 手机工具：发通知/读剪贴板/电池不问，写剪贴板/打开/发短信要问 */
-    if (!strcmp(name, "手机")) {
+    case 确认_按手机动作: {
+        /* 手机工具：发通知/读剪贴板/电池不问，写剪贴板/打开/发短信要问 */
         const char *a = arg_str(args, "action", "");
         if (!strcmp(a, "notify") || !strcmp(a, "clipboard_get") || !strcmp(a, "battery")) return 0;
         return 1;
     }
 
-    if (!strcmp(name, "执行命令")) {
+    case 确认_按命令: {
         /* 开关关着就是彻底放开，连危险命令也不问；
            想恢复逐条确认，把 SHELL_CONFIRM 改回 on */
         if (!cfg->shell_confirm) return 0;
@@ -1179,8 +1441,11 @@ int tool_needs_confirm(Session *s, const char *name, cJSON *args) {
         return 1;
     }
 
-    if (!strcmp(name, "写文件") || !strcmp(name, "改文件")) {
+    case 确认_按文件开关:
         return cfg->tool_confirm;
+
+    default:
+        break;
     }
 
     const Tool *t = tool_find(name);
@@ -1190,20 +1455,24 @@ int tool_needs_confirm(Session *s, const char *name, cJSON *args) {
     return 1;
 }
 
-/* 确认框该显示哪种来源：拦的是内核、危险清单，还是敏感路径 */
+/* 确认框该显示哪种来源：拦的是内核、危险清单，还是敏感路径。
+   9.1.14：按工具特性表的「确认」类别分派（同 确认_按命令 / 确认_按文件开关 两档）。 */
 const char *tool_confirm_kind(Session *s, const char *name, cJSON *args) {
     Config *cfg = s->cfg;
-    if (!strcmp(name, "执行命令")) {
+    const 工具特性 *f = 工具特性查(name);
+    switch (f ? f->确认 : 确认_通用) {
+    case 确认_按命令: {
         const char *cmd = arg_str(args, "command", "");
         if (cfg->kernel_lock && kernel_lock_hit(cmd)) return "KERNEL_LOCK 内核保护";
         if (config_is_dangerous(cfg, cmd)) return "危险命令清单";
         return "命令执行";
     }
-    if (!strcmp(name, "写文件") || !strcmp(name, "改文件")) {
+    case 确认_按文件开关:
         if (敏感路径(arg_str(args, "path", ""))) return "敏感路径";
         return "写文件";
+    default:
+        return "需要确认的操作";
     }
-    return "需要确认的操作";
 }
 
 /* ============================================================
@@ -1226,6 +1495,77 @@ static char *截断输出(Config *cfg, const char *name, char *s) {
     r[cut] = '\0';
     strcat(r, 标记);
     return r;
+}
+
+/* 9.1.14：从 execute_tool 抽出的特殊工具派发（只搬代码，逻辑与文案一字不动） */
+static char *执行_管理工具包(Session *s, const char *name, cJSON *args) {
+    (void)name;
+        const char *action = arg_str(args, "action", "list");
+        if (!strcmp(action, "list")) {
+            return kits_list_text(s->cfg);
+        }
+        const char *n = arg_str(args, "name", "");
+        char *msg = NULL;
+        int ok = 0;
+        if (!strcmp(action, "enable")) {
+            ok = kits_enable(s->cfg, n, &msg);
+        } else if (!strcmp(action, "disable")) {
+            ok = kits_disable(s->cfg, n, &msg);
+        } else {
+            return str_dup("action 只能是 list / enable / disable");
+        }
+        StrBuf sb;
+        sb_init(&sb);
+        sb_printf(&sb, "%s：%s",
+                  ok ? (!strcmp(action,"enable") ? "已启用" : "已停用") : "失败",
+                  msg ? msg : "");
+        free(msg);
+        return sb_take(&sb);
+}
+
+static char *执行_上下文管理(Session *s, const char *name, cJSON *args) {
+    (void)name;
+        const char *action = arg_str(args, "action", "status");
+        StrBuf sb;
+        sb_init(&sb);
+
+        if (!strcmp(action, "status")) {
+            char *st = session_context_status(s);
+            sb_append(&sb, st ? st : "");
+            free(st);
+        } else if (!strcmp(action, "search")) {
+            const char *kw = arg_str(args, "keyword", "");
+            if (!*kw) return str_dup("search 需要 keyword");
+            char *r = session_search_context(s, kw, 40);
+            sb_append(&sb, r ? r : "");
+            free(r);
+        } else if (!strcmp(action, "decompress")) {
+            int id = arg_int(args, "id", 0);
+            char err[256] = {0};
+            if (session_decompress(s, id, err, sizeof(err))) {
+                sb_printf(&sb, "已恢复压缩区间 #%d 的原文（上下文会变长）", id);
+            } else {
+                sb_printf(&sb, "恢复失败：%s", err[0] ? err : "没找到这个编号");
+            }
+        } else if (!strcmp(action, "unfold")) {
+            s->折到 = 0;
+            s->折后输入 = 0;
+            free(s->折卡);
+            s->折卡 = NULL;
+            存盘(s);
+            sb_append(&sb, "已取消折叠，历史全部恢复原样（下一轮前缀会变，命中率掉一次）");
+        } else if (!strcmp(action, "compress")) {
+            int keep = arg_int(args, "keep_recent", s->cfg->keep_turns);
+            const char *强调 = arg_str(args, "emphasis", "保留关键决定、文件路径、未完成事项");
+            if (session_archive_with(s, 强调, keep)) {
+                sb_printf(&sb, "已压缩成摘要；原文已落盘，可用 action=decompress 或 search 找回");
+            } else {
+                sb_append(&sb, "没有可压缩的内容（保留轮数太少，或已压过）");
+            }
+        } else {
+            sb_append(&sb, "action 只能是 status / search / decompress / compress / unfold");
+        }
+        return sb_take(&sb);
 }
 
 char *execute_tool(Session *s, const char *name, cJSON *args) {
@@ -1274,74 +1614,14 @@ char *execute_tool(Session *s, const char *name, cJSON *args) {
             return str_dup("未取得用户确认，已跳过");
         }
     }
-    /* ---------- 工具包管理（3 合 1） ---------- */
-    if (!strcmp(name, "管理工具包")) {
-        const char *action = arg_str(args, "action", "list");
-        if (!strcmp(action, "list")) {
-            return kits_list_text(s->cfg);
-        }
-        const char *n = arg_str(args, "name", "");
-        char *msg = NULL;
-        int ok = 0;
-        if (!strcmp(action, "enable")) {
-            ok = kits_enable(s->cfg, n, &msg);
-        } else if (!strcmp(action, "disable")) {
-            ok = kits_disable(s->cfg, n, &msg);
-        } else {
-            return str_dup("action 只能是 list / enable / disable");
-        }
-        StrBuf sb;
-        sb_init(&sb);
-        sb_printf(&sb, "%s：%s",
-                  ok ? (!strcmp(action,"enable") ? "已启用" : "已停用") : "失败",
-                  msg ? msg : "");
-        free(msg);
-        return sb_take(&sb);
-    }
 
-    /* ---------- 上下文管理 ---------- */
-    if (!strcmp(name, "上下文管理")) {
-        const char *action = arg_str(args, "action", "status");
-        StrBuf sb;
-        sb_init(&sb);
 
-        if (!strcmp(action, "status")) {
-            char *st = session_context_status(s);
-            sb_append(&sb, st ? st : "");
-            free(st);
-        } else if (!strcmp(action, "search")) {
-            const char *kw = arg_str(args, "keyword", "");
-            if (!*kw) return str_dup("search 需要 keyword");
-            char *r = session_search_context(s, kw, 40);
-            sb_append(&sb, r ? r : "");
-            free(r);
-        } else if (!strcmp(action, "decompress")) {
-            int id = arg_int(args, "id", 0);
-            char err[256] = {0};
-            if (session_decompress(s, id, err, sizeof(err))) {
-                sb_printf(&sb, "已恢复压缩区间 #%d 的原文（上下文会变长）", id);
-            } else {
-                sb_printf(&sb, "恢复失败：%s", err[0] ? err : "没找到这个编号");
-            }
-        } else if (!strcmp(action, "unfold")) {
-            s->折到 = 0;
-            s->折后输入 = 0;
-            free(s->折卡);
-            s->折卡 = NULL;
-            存盘(s);
-            sb_append(&sb, "已取消折叠，历史全部恢复原样（下一轮前缀会变，命中率掉一次）");
-        } else if (!strcmp(action, "compress")) {
-            int keep = arg_int(args, "keep_recent", s->cfg->keep_turns);
-            const char *强调 = arg_str(args, "emphasis", "保留关键决定、文件路径、未完成事项");
-            if (session_archive_with(s, 强调, keep)) {
-                sb_printf(&sb, "已压缩成摘要；原文已落盘，可用 action=decompress 或 search 找回");
-            } else {
-                sb_append(&sb, "没有可压缩的内容（保留轮数太少，或已压过）");
-            }
-        } else {
-            sb_append(&sb, "action 只能是 status / search / decompress / compress / unfold");
-        }
-        return sb_take(&sb);
+    /* 9.1.14：按工具特性表的「派发」类别走特殊工具，其余落到底下的查表执行 */
+    const 工具特性 *特 = 工具特性查(name);
+    switch (特 ? 特->派发 : 派发_普通) {
+    case 派发_工具包管理: return 执行_管理工具包(s, name, args);
+    case 派发_上下文管理: return 执行_上下文管理(s, name, args);
+    default: break;
     }
 
     /* 目标按与参数验证相同的顺序解析，避免同名工具更换执行身份。 */
@@ -3335,6 +3615,129 @@ static void 回合结束钩子(Session *s, int 出错, const char *最近错误,
         else       hooks_run("turn_end", s, 末次回复, NULL, NULL, NULL);
 }
 
+/* 拼一轮请求：system 提示 + 历史消息渲染。失败时自己通知，返回 NULL。
+ * 从 session_send 拆出来的，逻辑一字未改。 */
+static cJSON *拼本轮请求(Session *s) {
+    cJSON *req = cJSON_CreateArray();
+    char *sysprompt = build_system_prompt(s->cfg, s);
+    cJSON *sys = cJSON_CreateObject();
+    int ready = req && sys && sysprompt && cJSON_AddStringToObject(sys, "role", "system") &&
+                cJSON_AddStringToObject(sys, "content", sysprompt) && cJSON_AddItemToArray(req, sys);
+    if (!ready) cJSON_Delete(sys);
+    free(sysprompt);
+
+    /* 图片已在每轮结束时折成带路径的占位（见 折叠全部图），历史里不再有 base64，
+     * 拼请求时把消息原样引用过去即可。 */
+    if (ready) ready = compress_render_messages(s, req);
+    if (!ready) {
+        cJSON_Delete(req);
+        通知(s, "系统", "无法构造完整请求，已停止发送");
+        return NULL;
+    }
+    return req;
+}
+
+/* 记这一轮的 assistant 消息（正文 + 全部 tool_calls）进历史。
+ * 从 session_send 拆出来的，逻辑一字未改。 */
+static void 记工具调用消息(Session *s, const LLMResult *r) {
+    cJSON *am = 新历史消息("assistant");
+    if (r->content.len > 0) {
+        char *落 = 落盘回复(s, r->content.data);
+        cJSON_AddStringToObject(am, "content", 落 ? 落 : r->content.data);
+        free(落);
+    } else {
+        cJSON_AddNullToObject(am, "content");
+    }
+
+    cJSON *tcs = cJSON_CreateArray();
+    for (int i = 0; i < r->call_count; i++) {
+        cJSON *tc = cJSON_CreateObject();
+        cJSON_AddStringToObject(tc, "id", r->calls[i].id);
+        cJSON_AddStringToObject(tc, "type", "function");
+
+        cJSON *fn = cJSON_CreateObject();
+        cJSON_AddStringToObject(fn, "name",
+                                r->calls[i].name ? r->calls[i].name : "");
+        /*
+         * 参数落盘（8.4.35）：这段代码执行完就没用了，
+         * 超长的不该每轮重发。落盘失败时保持原样，不影响执行。
+         */
+        const char *原参 = r->calls[i].arguments.data ? r->calls[i].arguments.data : "{}";
+        char *参 = 落盘参数(s, 原参);
+        cJSON_AddStringToObject(fn, "arguments", 参 ? 参 : 原参);
+        free(参);
+        cJSON_AddItemToObject(tc, "function", fn);
+
+        cJSON_AddItemToArray(tcs, tc);
+    }
+    cJSON_AddItemToObject(am, "tool_calls", tcs);
+    cJSON_AddItemToArray(s->messages, am);
+    /*
+     * 这里故意不存盘：此刻“调用已写、结果未写”，
+     * 一旦被杀就留下悬空 tool_call，整个会话会一直 400。
+     * 等整批结果都补齐后再落盘（见循环末尾）。
+     */
+}
+
+/* 连续只读护栏：到报警线给模型塞一句催促，到中止线通知并叫停。
+ * 返回 1 = 中止。从 session_send 拆出来的，逻辑一字未改。 */
+static int 只读护栏(Session *s, int 连续只读, int 只读报警阈, int 只读中止阈) {
+    if (只读报警阈 > 0 && 连续只读 == 只读报警阈) {
+        /* 只给模型看，不弹给用户：催它别再只看、直接动手 */
+        cJSON *um = 新历史消息("user");
+        char 催[256];
+        snprintf(催, sizeof(催),
+                 "已连续只读 %d 轮，没有任何改动。别再看，直接动手改，或者一句话说明卡在哪。",
+                 只读报警阈);
+        cJSON_AddStringToObject(um, "content", 催);
+        cJSON_AddItemToArray(s->messages, um);
+    } else if (只读中止阈 > 0 && 连续只读 >= 只读中止阈) {
+        char 停[128];
+        snprintf(停, sizeof(停), "已连续只读 %d 轮没动手，先停下来", 只读中止阈);
+        通知(s, "系统", 停);
+        return 1;
+    }
+    return 0;
+}
+
+/* 回合收尾：修历史、生成标题、剩余插话、折叠图、落盘、轮次上限提示。
+ * 返回更新后的 出错。从 session_send 拆出来的，逻辑一字未改。 */
+static int 回合收尾(Session *s, int 完成, int 出错, cJSON *tools) {
+    /* 收尾对账：任何提前退出（中断/上限/防重复）都可能留下悬空调用 */
+    if (修历史(s)) {
+        if (s->cb.on_text)
+            s->cb.on_text("系统", "已修复历史里未完成的工具调用记录", s->cb.ud);
+
+    }
+
+    if (完成 && s->cfg->auto_title && !s->标题已生成 && s->已用轮数 >= 1) {
+        生成标题(s);
+    }
+
+    /* 轮数用完还排着的插话，至少记进历史，别悄悄丢 */
+    {
+        int 忽略 = 0;
+        if (合并插话(s, &忽略) > 0)
+            通知(s, "系统", "插话已记下，但轮次用完了，没来得及回");
+    }
+    /* 图只在收到它的这一轮真发给模型；一轮结束就永久折成带路径的文字占位，
+     * 会话文件里不再留 base64，以后靠路径用「看图」重开。 */
+    折叠全部图(s->messages);
+    cJSON_Delete(tools);
+    if (存盘(s)) 出错 = 1;
+    if (!完成 && !出错) {
+        {
+            char 提示[256];
+            snprintf(提示, sizeof(提示),
+                     "达到模型请求轮次上限（MAX_TURNS=%d），任务尚未完成",
+                     s->cfg->max_turns);
+            通知(s, "系统", 提示);
+        }
+        出错 = 1;
+    }
+    return 出错;
+}
+
 int session_send(Session *s, const char *input) {
     if (!input || !*input) return -1;
 
@@ -3378,20 +3781,8 @@ int session_send(Session *s, const char *input) {
         if (session_compress_auto(s)) hooks_run("compress", s, NULL, NULL, NULL, NULL);
 
         /* 拼请求 */
-        cJSON *req = cJSON_CreateArray();
-        char *sysprompt = build_system_prompt(s->cfg, s);
-        cJSON *sys = cJSON_CreateObject();
-        int ready = req && sys && sysprompt && cJSON_AddStringToObject(sys, "role", "system") &&
-                    cJSON_AddStringToObject(sys, "content", sysprompt) && cJSON_AddItemToArray(req, sys);
-        if (!ready) cJSON_Delete(sys);
-        free(sysprompt);
-
-        /* 图片已在每轮结束时折成带路径的占位（见 折叠全部图），历史里不再有 base64，
-         * 拼请求时把消息原样引用过去即可。 */
-        if (ready) ready = compress_render_messages(s, req);
-        if (!ready) {
-            cJSON_Delete(req);
-            通知(s, "系统", "无法构造完整请求，已停止发送");
+        cJSON *req = 拼本轮请求(s);
+        if (!req) {
             出错 = 1;
             break;
         }
@@ -3480,38 +3871,7 @@ int session_send(Session *s, const char *input) {
         /* 逐项判定：合法的照常执行，不合法的补占位结果并点名，不做整批作废。 */
 
         /* 有工具调用：先记 assistant 消息 */
-        cJSON *am = 新历史消息("assistant");
-        if (r.content.len > 0) {
-            char *落 = 落盘回复(s, r.content.data);
-            cJSON_AddStringToObject(am, "content", 落 ? 落 : r.content.data);
-            free(落);
-        } else {
-            cJSON_AddNullToObject(am, "content");
-        }
-
-        cJSON *tcs = cJSON_CreateArray();
-        for (int i = 0; i < r.call_count; i++) {
-            cJSON *tc = cJSON_CreateObject();
-            cJSON_AddStringToObject(tc, "id", r.calls[i].id);
-            cJSON_AddStringToObject(tc, "type", "function");
-
-            cJSON *fn = cJSON_CreateObject();
-            cJSON_AddStringToObject(fn, "name",
-                                    r.calls[i].name ? r.calls[i].name : "");
-            /*
-             * 参数落盘（8.4.35）：这段代码执行完就没用了，
-             * 超长的不该每轮重发。落盘失败时保持原样，不影响执行。
-             */
-            const char *原参 = r.calls[i].arguments.data ? r.calls[i].arguments.data : "{}";
-            char *参 = 落盘参数(s, 原参);
-            cJSON_AddStringToObject(fn, "arguments", 参 ? 参 : 原参);
-            free(参);
-            cJSON_AddItemToObject(tc, "function", fn);
-
-            cJSON_AddItemToArray(tcs, tc);
-        }
-        cJSON_AddItemToObject(am, "tool_calls", tcs);
-        cJSON_AddItemToArray(s->messages, am);
+        记工具调用消息(s, &r);
         /*
          * 这里故意不存盘：此刻“调用已写、结果未写”，
          * 一旦被杀就留下悬空 tool_call，整个会话会一直 400。
@@ -3520,55 +3880,10 @@ int session_send(Session *s, const char *input) {
 
         if (执行一批工具(s, &r, 上次签名, sizeof(上次签名), &重复次数, &连续只读,
                           见过, &见过数)) 出错 = 1;
-        else if (只读报警阈 > 0 && 连续只读 == 只读报警阈) {
-            /* 只给模型看，不弹给用户：催它别再只看、直接动手 */
-            cJSON *um = 新历史消息("user");
-            char 催[256];
-            snprintf(催, sizeof(催),
-                     "已连续只读 %d 轮，没有任何改动。别再看，直接动手改，或者一句话说明卡在哪。",
-                     只读报警阈);
-            cJSON_AddStringToObject(um, "content", 催);
-            cJSON_AddItemToArray(s->messages, um);
-        } else if (只读中止阈 > 0 && 连续只读 >= 只读中止阈) {
-            char 停[128];
-            snprintf(停, sizeof(停), "已连续只读 %d 轮没动手，先停下来", 只读中止阈);
-            通知(s, "系统", 停);
-            出错 = 1;
-        }
+        else if (只读护栏(s, 连续只读, 只读报警阈, 只读中止阈)) 出错 = 1;
     }
 
-    /* 收尾对账：任何提前退出（中断/上限/防重复）都可能留下悬空调用 */
-    if (修历史(s)) {
-        if (s->cb.on_text)
-            s->cb.on_text("系统", "已修复历史里未完成的工具调用记录", s->cb.ud);
-
-    }
-
-    if (完成 && s->cfg->auto_title && !s->标题已生成 && s->已用轮数 >= 1) {
-        生成标题(s);
-    }
-
-    /* 轮数用完还排着的插话，至少记进历史，别悄悄丢 */
-    {
-        int 忽略 = 0;
-        if (合并插话(s, &忽略) > 0)
-            通知(s, "系统", "插话已记下，但轮次用完了，没来得及回");
-    }
-    /* 图只在收到它的这一轮真发给模型；一轮结束就永久折成带路径的文字占位，
-     * 会话文件里不再留 base64，以后靠路径用「看图」重开。 */
-    折叠全部图(s->messages);
-    cJSON_Delete(tools);
-    if (存盘(s)) 出错 = 1;
-    if (!完成 && !出错) {
-        {
-            char 提示[256];
-            snprintf(提示, sizeof(提示),
-                     "达到模型请求轮次上限（MAX_TURNS=%d），任务尚未完成",
-                     s->cfg->max_turns);
-            通知(s, "系统", 提示);
-        }
-        出错 = 1;
-    }
+    出错 = 回合收尾(s, 完成, 出错, tools);
 
     /* 每 N 轮更新交接 */
     if (!出错 && !g_llm_abort && s->cfg->handoff_every > 0 && s->已用轮数 % s->cfg->handoff_every == 0) {

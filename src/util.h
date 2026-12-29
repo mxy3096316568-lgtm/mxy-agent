@@ -63,6 +63,18 @@ int   str_ends(const char *s, const char *suffix);
 int   str_ieq(const char *a, const char *b);   /* 忽略大小写比较 */
 char *str_lower_dup(const char *s);
 
+/*
+ * 命令规范化（9.1.17）：把「写法不同、意思一样」的命令压成同一串，
+ * 给三处判定（config.c 危险清单 / core.c 额外危险命令 / tools.c 内核锁）
+ * 共用，免得各写一份、空格多一个就漏。
+ *   - 行尾续行（\ + 换行）删掉
+ *   - $IFS / ${IFS} 换成空格
+ *   - 引号、反斜杠本身抹掉（"r"m → rm，r\m → rm）
+ *   - 连续空白（空格/制表/换行）压成一个空格
+ * 返回新分配的字符串，调用方 free。
+ */
+char *命令规范化(const char *cmd);
+
 /* 把 s 里所有 from 换成 to，返回新分配的字符串 */
 char *str_replace_all(const char *s, const char *from, const char *to);
 

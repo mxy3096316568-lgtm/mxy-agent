@@ -712,111 +712,129 @@ static int 做检查(Config *c) {
     return 0;
 }
 
-int main(int argc, char **argv) {
-    signal(SIGPIPE, SIG_IGN);
+/* main 的启动开关集中放这儿，方便把 main 拆成几个小函数。 */
+typedef struct {
+    int 只要检查;
+    int 只要配置;
+    int 要测试;
+    int 要统计;
+    int 要接口;
+    int 要自检;
+    int 要内核;
+    int 要工具;
+    const char *一次性文本;
+    const char *配置名字;
+    const char *工作区参数;
+} 启动选项;
 
-    int 只要检查 = 0;
-    int 只要配置 = 0;
-    int 要测试 = 0;
-    int 要统计 = 0;
-    int 要接口 = 0;
-    int 要自检 = 0;
-    int 要内核 = 0;
-    int 要工具 = 0;
-    const char *一次性文本 = NULL;
-    const char *配置名字 = NULL;
-    const char *工作区参数 = NULL;
-
+/* 从 main 拆出来的：扫一遍 argv 填进 *p。
+ * 返回 1 = 已经处理完了（--版本 / --帮助），退出码写在 *退出码；返回 0 = 继续往下走。 */
+static int 解析启动参数(int argc, char **argv, 启动选项 *p, int *退出码) {
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--检查") || !strcmp(argv[i], "-c")) {
-            只要检查 = 1;
+            p->只要检查 = 1;
         } else if (!strcmp(argv[i], "--测试")) {
-            要测试 = 1;
+            p->要测试 = 1;
         } else if (!strcmp(argv[i], "--统计")) {
-            要统计 = 1;
+            p->要统计 = 1;
         } else if (!strcmp(argv[i], "--接口")) {
-            要接口 = 1;
+            p->要接口 = 1;
         } else if (!strcmp(argv[i], "--json")) {
             g_json_mode = 1;
         } else if (!strcmp(argv[i], "--自检")) {
-            要自检 = 1;
+            p->要自检 = 1;
         } else if (!strcmp(argv[i], "--内核")) {
-            要内核 = 1;
+            p->要内核 = 1;
         } else if (!strcmp(argv[i], "--工具")) {
-            要工具 = 1;
+            p->要工具 = 1;
         } else if (!strcmp(argv[i], "--一次性") || !strcmp(argv[i], "-p")) {
-            if (i + 1 < argc) 一次性文本 = argv[++i];
+            if (i + 1 < argc) p->一次性文本 = argv[++i];
         } else if (!strcmp(argv[i], "--resume")) {
             if (i + 1 < argc) snprintf(g_续接sid, sizeof(g_续接sid), "%s", argv[++i]);
         } else if (!strcmp(argv[i], "--continue")) {
             snprintf(g_续接sid, sizeof(g_续接sid), "%s", "@最新");
         } else if (!strcmp(argv[i], "--配置")) {
-            只要配置 = 1;
-            if (i + 1 < argc && argv[i + 1][0] != '-') 配置名字 = argv[++i];
+            p->只要配置 = 1;
+            if (i + 1 < argc && argv[i + 1][0] != '-') p->配置名字 = argv[++i];
         } else if (!strcmp(argv[i], "--工作区") || !strcmp(argv[i], "-w")) {
-            if (i + 1 < argc) 工作区参数 = argv[++i];
+            if (i + 1 < argc) p->工作区参数 = argv[++i];
         } else if (!strcmp(argv[i], "--版本") || !strcmp(argv[i], "-v")) {
             printf("mxy %s\n", MXY_VERSION);
-            return 0;
+            *退出码 = 0;
+            return 1;
         } else if (!strcmp(argv[i], "--帮助") || !strcmp(argv[i], "-h")) {
             打印用法();
-            return 0;
+            *退出码 = 0;
+            return 1;
         }
     }
+    return 0;
+}
 
+/* 从 main 拆出来的：按「--工作区」改环境变量，让路径发现走这个 */
+static void 用指定工作区(const 启动选项 *p) {
     /* 指定了工作区：改环境变量，让路径发现走这个 */
-    if (工作区参数) {
-        char *cfg = path_join(工作区参数, "配置/config.txt");
+    if (p->工作区参数) {
+        char *cfg = path_join(p->工作区参数, "配置/config.txt");
         setenv("MXY_CONFIG", cfg, 1);
         free(cfg);
     }
+}
 
-    Config cfg;
-    config_init(&cfg);
+/* 从 main 拆出来的：初始化配置 + 读配置 + 写启动记录。
+ * 返回 0 = 可以继续；返回 1 = 读配置失败，原因已打印。 */
+static int 载入配置(Config *cfg, int 只要配置) {
+    config_init(cfg);
 
     char 配置路径[MAX_PATH_LEN];
     config_locate(配置路径, sizeof(配置路径));
-    int loaded = config_load(&cfg, 配置路径) == 0;
+    int loaded = config_load(cfg, 配置路径) == 0;
     if (!loaded && !只要配置) {
         fprintf(stderr, "读取配置或危险命令清单失败，请检查 %s 及其配置目录\n", 配置路径);
-        config_free(&cfg);
+        config_free(cfg);
         return 1;
     }
     if (loaded) {
         {
             /* 启动记录：出现「两个实例」时，这份日志就是证据。 */
             char 日志[MAX_PATH_LEN];
-            snprintf(日志, sizeof(日志), "%s/03-临时/mxy-启动.log", cfg.workspace);
+            snprintf(日志, sizeof(日志), "%s/03-临时/mxy-启动.log", cfg->workspace);
             FILE *lf = fopen(日志, "a");
             if (lf) {
                 char 时间[32];
                 time_now_str(时间, sizeof(时间));
-                fprintf(lf, "%s pid=%ld ver=%s ws=%s\n", 时间, (long)getpid(), MXY_VERSION, cfg.workspace);
+                fprintf(lf, "%s pid=%ld ver=%s ws=%s\n", 时间, (long)getpid(), MXY_VERSION, cfg->workspace);
                 fclose(lf);
             }
         }
-        memory_repair_legacy_backups(&cfg);
+        memory_repair_legacy_backups(cfg);
     }
+    return 0;
+}
 
-    if (只要检查) {
-        int rc = 做检查(&cfg);
-        config_free(&cfg);
-        return rc;
+/* 从 main 拆出来的：一次性子命令（--检查/--配置/--测试/--工具/--一次性/--内核/--自检/--接口/--统计），
+ * 顺便处理 MXY_HOOKS 那个开关。
+ * 返回 1 = 已经办完，退出码写在 *退出码；返回 0 = 不是子命令，继续启动界面。 */
+static int 跑子命令(Config *cfg, 启动选项 *p, int *退出码) {
+    if (p->只要检查) {
+        int rc = 做检查(cfg);
+        *退出码 = rc;
+        return 1;
     }
-    if (只要配置) {
-        显示配置(&cfg, 配置名字);
-        config_free(&cfg);
-        return 0;
+    if (p->只要配置) {
+        显示配置(cfg, p->配置名字);
+        *退出码 = 0;
+        return 1;
     }
-    if (要测试) {
-        int rc = 测试连接(&cfg);
-        config_free(&cfg);
-        return rc;
+    if (p->要测试) {
+        int rc = 测试连接(cfg);
+        *退出码 = rc;
+        return 1;
     }
-    if (要工具) {
-        列工具(&cfg);
-        config_free(&cfg);
-        return 0;
+    if (p->要工具) {
+        列工具(cfg);
+        *退出码 = 0;
+        return 1;
     }
 
     /*
@@ -828,46 +846,48 @@ int main(int argc, char **argv) {
         if (hooks_on && *hooks_on && config_parse_bool(hooks_on, 0)) g_hooks_enabled = 1;
     }
 
-    if (一次性文本) {
-        int rc = 一次性(&cfg, 一次性文本);
-        config_free(&cfg);
-        return rc;
+    if (p->一次性文本) {
+        int rc = 一次性(cfg, p->一次性文本);
+        *退出码 = rc;
+        return 1;
     }
 
-    if (要内核) {
-        内核信息(&cfg);
-        config_free(&cfg);
-        return 0;
+    if (p->要内核) {
+        内核信息(cfg);
+        *退出码 = 0;
+        return 1;
     }
 
-    if (要自检) {
-        int rc = 自检(&cfg);
-        config_free(&cfg);
-        return rc ? 1 : 0;
+    if (p->要自检) {
+        int rc = 自检(cfg);
+        *退出码 = rc ? 1 : 0;
+        return 1;
     }
 
-    if (要接口) {
-        接口(&cfg);
-        config_free(&cfg);
-        return 0;
+    if (p->要接口) {
+        接口(cfg);
+        *退出码 = 0;
+        return 1;
     }
 
-    if (要统计) {
-        统计(&cfg);
-        config_free(&cfg);
-        return 0;
+    if (p->要统计) {
+        统计(cfg);
+        *退出码 = 0;
+        return 1;
     }
+    return 0;
+}
 
-    /* 先建目录树，再检查（否则第一次启动会因为工作区不存在而报错） */
-    建目录树(cfg.workspace);
+/* 从 main 拆出来的：建目录树 → 配置自检 → 起界面 → 存盘收尾，返回进程退出码 */
+static int 跑界面(Config *cfg) {
+    建目录树(cfg->workspace);
 
     char 错误[2048];
-    int 问题 = config_check(&cfg, 错误, sizeof(错误));
+    int 问题 = config_check(cfg, 错误, sizeof(错误));
     if (问题) {
         printf("启动前先解决这些问题：\n\n");
         printf("%s", 错误);
-        printf("\n配置文件：%s\n", cfg.config_path);
-        config_free(&cfg);
+        printf("\n配置文件：%s\n", cfg->config_path);
         return 1;
     }
 
@@ -875,7 +895,6 @@ int main(int argc, char **argv) {
     if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
         printf("mxy 是交互式界面，需要在终端里直接运行。\n");
         printf("比如：在 Termux 里敲 mxy，不要重定向输入输出。\n");
-        config_free(&cfg);
         return 1;
     }
 
@@ -891,17 +910,16 @@ int main(int argc, char **argv) {
     cb.confirm = ui_confirm;
     cb.take_interjection = ui_take_interjection;
 
-    tools_load_plugins(&cfg);      /* 插件只在这里扫一次，之后全是工作区的事 */
+    tools_load_plugins(cfg);      /* 插件只在这里扫一次，之后全是工作区的事 */
 
-    Session *sess = session_new(&cfg, cb);
+    Session *sess = session_new(cfg, cb);
     if (!sess) {
         printf("创建会话失败\n");
-        config_free(&cfg);
         return 1;
     }
 
     UI ui;
-    ui_init(&ui, &cfg, sess);
+    ui_init(&ui, cfg, sess);
     /* 回调要拿到 TUI 指针，否则 AI 回复和工具行显示不出来 */
     sess->cb.ud = ui.tui;
 
@@ -923,6 +941,28 @@ int main(int argc, char **argv) {
     }
     ui_cleanup(&ui);
     session_free(sess);
-    config_free(&cfg);
     return ui_exit_signal ? 128 + ui_exit_signal : rc;
+}
+
+int main(int argc, char **argv) {
+    signal(SIGPIPE, SIG_IGN);
+
+    启动选项 参数;
+    memset(&参数, 0, sizeof(参数));
+    int 退出码 = 0;
+    if (解析启动参数(argc, argv, &参数, &退出码)) return 退出码;
+
+    用指定工作区(&参数);
+
+    Config cfg;
+    if (载入配置(&cfg, 参数.只要配置)) return 1;
+
+    if (跑子命令(&cfg, &参数, &退出码)) {
+        config_free(&cfg);
+        return 退出码;
+    }
+
+    int rc = 跑界面(&cfg);
+    config_free(&cfg);
+    return rc;
 }

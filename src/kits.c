@@ -158,7 +158,8 @@ static int 读配置json(Kit *k) {
                 break;
             }
             if (used) k->groups[used++] = ',';
-            strcpy(k->groups + used, it->valuestring);
+            size_t vlen = strlen(it->valuestring);
+            memcpy(k->groups + used, it->valuestring, vlen + 1);   /* 上面已查过总长装得下 */
         }
     }
 

@@ -76,7 +76,11 @@ int main(int argc, char **argv) {
         setenv("FIXTURE_MODE", stale ? "old-response" : "old-history", 1);
         LLMResult history;
         int rc = llm_chat(&cfg, old, NULL, NULL, NULL, NULL, &history);
-        assert(stale ? rc == LLM_FAILED && strstr(history.error, "未声明") : rc == 0);
+        /* 8.4.44 起：模型回了一个不在工具表里的名字，只把那条标 invalid（执行阶段
+           补一条说明性结果），不再整批失败。历史（old-history）照旧直接成功。 */
+        assert(rc == 0);
+        assert(stale ? (history.call_count == 1 && history.calls[0].invalid)
+                     : history.call_count == 0);
         assert(cJSON_Compare(old, original, 1));
         llm_result_free(&history);
     }

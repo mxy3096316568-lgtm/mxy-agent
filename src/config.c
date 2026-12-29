@@ -50,7 +50,7 @@ void config_init(Config *c) {
              "https://api.deepseek.com/v1/chat/completions");
     snprintf(c->model, sizeof(c->model), "deepseek-chat");
     snprintf(c->reasoning, sizeof(c->reasoning), "medium");
-    snprintf(c->workspace, sizeof(c->workspace), "/sdcard/MXY");
+    snprintf(c->workspace, sizeof(c->workspace), "%s", MXY_DEFAULT_WORKSPACE);
 
     c->temperature = -1.0; /* 9.1.6：默认不发，保持服务端默认行为 */
     c->max_tokens = 0;
@@ -166,9 +166,9 @@ void config_locate(char *out, size_t n) {
                     /* 指针失效：回退，不拦路 */
                     fprintf(stderr,
                             "提示：工作区指针失效（%s 下没有 配置/config.txt），"
-                            "已临时改用 /sdcard/MXY。\n"
+                            "已临时改用 %s。\n"
                             "      需要恢复原工作区就改回来：echo '%s' > %s\n",
-                            line, line, ptr);
+                            line, MXY_DEFAULT_WORKSPACE, line, ptr);
                 }
                 free(content);
             }
@@ -176,7 +176,7 @@ void config_locate(char *out, size_t n) {
     }
 
     /* 3. 默认 */
-    snprintf(out, n, "/sdcard/MXY/配置/config.txt");
+    snprintf(out, n, "%s/配置/config.txt", MXY_DEFAULT_WORKSPACE);
 }
 
 /* ============================================================
@@ -224,14 +224,18 @@ static int parse_ratio(const char *v, double min, double max, double *out) {
  * 结果请求打到 /v1 上，服务端返回 404 纯文本，看起来就是“没有返回内容”。
  * 这里在末尾是 /v1 时自动补全。
  */
-static void 规范端点(char *e) {
-    if (!e || !*e) return;
+static int 规范端点(char *e, size_t size) {
+    if (!e || !*e) return 0;
     size_t n = strlen(e);
     while (n > 0 && e[n - 1] == '/') e[--n] = '\0';
-    if (strstr(e, "/chat/completions")) return;
+    if (strstr(e, "/chat/completions")) return 0;
     if (n >= 3 && strcmp(e + n - 3, "/v1") == 0) {
-        strncat(e, "/chat/completions", 512 - strlen(e) - 1);
+        static const char 尾[] = "/chat/completions";
+        /* 装不下就整条判无效，不截出半个 URL */
+        if (n + sizeof(尾) > size) return -1;
+        memcpy(e + n, 尾, sizeof(尾));
     }
+    return 0;
 }
 
 /* ============================================================
@@ -239,18 +243,30 @@ static void 规范端点(char *e) {
  * ============================================================ */
 
 static int set_str(char *dst, size_t size, const char *val) {
-    if (strlen(val) >= size) return -1;
-    strcpy(dst, val);
+    size_t len = strlen(val);
+    if (len >= size) return -1;
+    memcpy(dst, val, len + 1);   /* 上面已确认装得下，不走 snprintf 静默截断 */
     return 1;
 }
 
 /* 返回 1 已识别、0 未知键、-1 值有误。保留对扩展键的兼容。 */
-static int apply_kv(Config *c, const char *key, const char *val) {
+/* 文本键：直接拷进字段。认了返回 1、值有误 -1、不认识 0。
+ * 从 apply_kv 拆出来的，逻辑一字未改。 */
+static int apply_kv_文本(Config *c, const char *key, const char *val) {
     if (!strcmp(key, "API_KEY")) return set_str(c->api_key, sizeof(c->api_key), val);
     if (!strcmp(key, "ENDPOINT")) return set_str(c->endpoint, sizeof(c->endpoint), val);
     if (!strcmp(key, "MODEL")) return set_str(c->model, sizeof(c->model), val);
     if (!strcmp(key, "REASONING")) return set_str(c->reasoning, sizeof(c->reasoning), val);
     if (!strcmp(key, "CURL")) return set_str(c->curl, sizeof(c->curl), val);
+    if (!strcmp(key, "WORKSPACE")) return set_str(c->workspace, sizeof(c->workspace), val);
+    if (!strcmp(key, "UI_STYLE")) return set_str(c->ui_style, sizeof(c->ui_style), val);
+    if (!strcmp(key, "HOOKS_DIR")) return set_str(c->hooks_dir, sizeof(c->hooks_dir), val);
+    return 0;
+}
+
+/* 数值键：整数 / 小数夹取，INBOX 那个门也在这里。
+ * 认了返回 1、值有误 -1、不认识 0。从 apply_kv 拆出来的，逻辑一字未改。 */
+static int apply_kv_数值(Config *c, const char *key, const char *val) {
     if (!strcmp(key, "TEMPERATURE") || !strcmp(key, "温度")) {
         if (!*val) { c->temperature = -1.0; return 1; }
         return parse_ratio(val, 0.0, 2.0, &c->temperature);
@@ -259,8 +275,6 @@ static int apply_kv(Config *c, const char *key, const char *val) {
         if (!*val) { c->max_tokens = 0; return 1; }
         return parse_int(val, 1, 2000000, &c->max_tokens);
     }
-    if (!strcmp(key, "WORKSPACE")) return set_str(c->workspace, sizeof(c->workspace), val);
-    if (!strcmp(key, "UI_STYLE")) return set_str(c->ui_style, sizeof(c->ui_style), val);
     if (!strcmp(key, "CONTEXT_K")) return parse_int(val, 1, 1000000, &c->context_k);
     if (!strcmp(key, "MAX_TURNS")) return parse_int(val, 1, 1000, &c->max_turns);
     if (!strcmp(key, "只读报警")) return parse_int(val, 0, 200, &c->只读报警);
@@ -285,12 +299,16 @@ static int apply_kv(Config *c, const char *key, const char *val) {
     if (!strcmp(key, "REQUEST_TIMEOUT")) return parse_int(val, 10, 3600, &c->request_timeout);
     if (!strcmp(key, "HOOK_TIMEOUT")) return parse_int(val, 100, 600000, &c->hook_timeout);
     if (!strcmp(key, "HANDOFF_MAX_BYTES")) return parse_int(val, 1000, 400000, &c->handoff_max_bytes);
-    if (!strcmp(key, "HOOKS_DIR")) return set_str(c->hooks_dir, sizeof(c->hooks_dir), val);
     if (!strcmp(key, "MAX_TOOL_OUTPUT")) return parse_int(val, 1000, 1000000, &c->max_tool_output);
     if (!strcmp(key, "PROMPT_AT")) return parse_ratio(val, 0.1, 0.9, &c->prompt_at);
     if (!strcmp(key, "CLEAN_AT")) return parse_ratio(val, 0.1, 0.95, &c->clean_at);
     if (!strcmp(key, "ARCHIVE_AT")) return parse_ratio(val, 0.1, 0.98, &c->archive_at);
+    return 0;
+}
 
+/* 开关键：一组开关字段共用 config_parse_bool。
+ * 认了返回 1、值有误 -1、不认识 0。从 apply_kv 拆出来的，逻辑一字未改。 */
+static int apply_kv_开关(Config *c, const char *key, const char *val) {
     int *flag;
     if (!strcmp(key, "AUTO_TITLE")) flag = &c->auto_title;
     else if (!strcmp(key, "VISION")) flag = &c->vision;
@@ -301,6 +319,16 @@ static int apply_kv(Config *c, const char *key, const char *val) {
     else return 0;
     *flag = config_parse_bool(val, -1);
     return *flag < 0 ? -1 : 1;
+}
+
+/* 返回 1 已识别、0 未知键、-1 值有误。保留对扩展键的兼容。
+ * 键分三类：文本 / 数值 / 开关，各查一摊，谁认了谁返回。 */
+static int apply_kv(Config *c, const char *key, const char *val) {
+    int r = apply_kv_文本(c, key, val);
+    if (r) return r;
+    r = apply_kv_数值(c, key, val);
+    if (r) return r;
+    return apply_kv_开关(c, key, val);
 }
 
 /* 打开后核对同一个文件。替换成 FIFO 或目录时也应立即返回。 */
@@ -362,7 +390,7 @@ static int read_config(Config *c) {
     int complete = n < 0 && feof(file) && !ferror(file);
     free(line);
     if (fclose(file) || !complete || !recognized) return -1;
-    规范端点(c->endpoint);
+    if (规范端点(c->endpoint, sizeof(c->endpoint)) < 0) return -1;
     if (!c->model[0] || !c->endpoint[0] || !c->workspace[0] ||
         c->prompt_at >= c->clean_at || c->clean_at >= c->archive_at) return -1;
     return 0;
@@ -376,13 +404,15 @@ static int load_snapshot(Config *c, const char *path, int reload, int keep_works
     config_init(&next);
     if (!path || !*path) path = c->config_path;
     if (*path) {
-        if (strlen(path) >= sizeof(next.config_path)) return -1;
-        strcpy(next.config_path, path);
+        size_t len = strlen(path);
+        if (len >= sizeof(next.config_path)) return -1;
+        memcpy(next.config_path, path, len + 1);   /* 长度已确认装得下 */
     } else {
         config_locate(next.config_path, sizeof(next.config_path));
     }
     /* 首次启动即使配置缺失，也保留定位结果供 --配置 和诊断显示。 */
-    if (!reload && !c->config_path[0]) strcpy(c->config_path, next.config_path);
+    if (!reload && !c->config_path[0])
+        snprintf(c->config_path, sizeof(c->config_path), "%s", next.config_path);
     if (read_config(&next)) return -1;
     if (reload && (!next.api_key[0] || !dir_exists(next.workspace))) return -1;
     int changed = strcmp(c->workspace, next.workspace) != 0;
@@ -560,17 +590,25 @@ static int read_trusted(Config *c, int require_file) {
 
 int config_is_dangerous(const Config *c, const char *command) {
     if (!command) return 0;
-    /* 文件头写的是「不区分大小写」，以前用 strstr 其实区分 —— 改成 strcasestr */
+    /*
+     * 9.1.17（D-06）：先规范化再比 —— `rm  -rf`、`r''m -rf`、`$IFS` 拆出来的
+     * 空格都算同一个意思。以前各写各的 strstr，多一个空格就漏。
+     * 文件头写的是「不区分大小写」，以前用 strstr 其实区分 —— 改成 strcasestr。
+     */
+    char *命 = 命令规范化(command);
+    const char *q = 命 ? 命 : command;
+    int 命中 = 0;
     if (c->dangerous) {
         for (int i = 0; i < c->dangerous_count; i++) {
-            if (strcasestr(command, c->dangerous[i])) return 1;
+            if (strcasestr(q, c->dangerous[i])) { 命中 = 1; break; }
         }
     } else {
         for (int i = 0; i < DANGER_FALLBACK_COUNT; i++) {
-            if (strcasestr(command, 兜底危险命令[i])) return 1;
+            if (strcasestr(q, 兜底危险命令[i])) { 命中 = 1; break; }
         }
     }
-    return 0;
+    free(命);
+    return 命中;
 }
 
 int config_is_trusted(const Config *c, const char *command) {

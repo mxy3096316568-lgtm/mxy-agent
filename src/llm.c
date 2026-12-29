@@ -283,7 +283,7 @@ static int collect_name(ToolNames *names, const cJSON *item, const cJSON *defini
     names->entries = p;
     ToolName *entry = &p[names->count++];
     *entry = (ToolName){ .local = local, .definition = definition };
-    if (valid_wire_name(local)) strcpy(entry->wire, local);
+    if (valid_wire_name(local)) snprintf(entry->wire, sizeof(entry->wire), "%s", local);
     return 1;
 }
 
@@ -354,7 +354,7 @@ static int build_tool_names(ToolNames *names, cJSON *tools, cJSON *messages) {
         snprintf(candidate, sizeof(candidate), "mxy_%016" PRIx64, hash);
         for (size_t suffix = 1; wire_entry(names, candidate); suffix++)
             snprintf(candidate, sizeof(candidate), "mxy_%016" PRIx64 "_%zu", hash, suffix);
-        strcpy(entry->wire, candidate);
+        snprintf(entry->wire, sizeof(entry->wire), "%s", candidate);   /* candidate 最长 64+后缀 */
     }
     return 1;
 }

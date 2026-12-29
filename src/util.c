@@ -304,6 +304,38 @@ char *str_lower_dup(const char *s) {
     return p;
 }
 
+/*
+ * 命令规范化（9.1.17，D-06）：三处判定共用一张「意思一样就长一样」的串。
+ *   - `\` + 换行：续行，整对丢掉
+ *   - `\` + 别的字符：转义，只留后一个字（\" → "）
+ *   - $IFS / ${IFS} → 一个空格
+ *   - 连续空白（空格/制表/换行/回车）压成一个空格，头尾不要空格
+ * 引号本身留着 —— 结构判定（去引号副本、literal_inspection）还要靠它们。
+ */
+char *命令规范化(const char *cmd) {
+    if (!cmd) return str_dup("");
+    StrBuf sb;
+    sb_init(&sb);
+    int 上空格 = 1;                 /* 开头不留空格 */
+    for (size_t i = 0; cmd[i]; ) {
+        char ch = cmd[i];
+        if (ch == '\\' && cmd[i+1] == '\n') { i += 2; continue; }
+        if (ch == '\\' && cmd[i+1] == '\r' && cmd[i+2] == '\n') { i += 3; continue; }
+        if (ch == '\\' && cmd[i+1]) { ch = cmd[i+1]; i += 2; }   /* 转义：留后一个字 */
+        else if (ch == '$' && !strncmp(cmd + i, "${IFS}", 6)) { ch = ' '; i += 6; }
+        else if (ch == '$' && !strncmp(cmd + i, "$IFS", 4)) { ch = ' '; i += 4; }
+        else i++;
+        if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') {
+            if (!上空格) { sb_append_char(&sb, ' '); 上空格 = 1; }
+        } else {
+            sb_append_char(&sb, ch);
+            上空格 = 0;
+        }
+    }
+    if (sb.len > 0 && sb.data[sb.len-1] == ' ') sb.data[--sb.len] = '\0';
+    return sb_take(&sb);
+}
+
 char *sh_quote(const char *s) {
     if (!s) s = "";
     StrBuf sb;

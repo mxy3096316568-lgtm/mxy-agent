@@ -17,6 +17,25 @@ flags = ['-std=c11', '-O2', '-Wall', '-Wextra']
 sources = [str(path) for path in sorted(Path('src').glob('*.c')) if path.name != 'main.c']
 with tempfile.TemporaryDirectory(prefix='mxy-review-') as directory:
     root = Path(directory)
+    gates = root / 'tool_gates'
+    gate_sources = [path for path in sources if not path.endswith('core.c')]
+    subprocess.run([cc, *flags, '-o', str(gates), 'test/test_tool_gates.c',
+                    *gate_sources, '-lm'], check=True)
+    got = subprocess.run([str(gates)], check=True, capture_output=True, text=True)
+    want = Path('test/test_tool_gates.golden').read_text()
+    assert got.stdout == want, '工具闸门行为变了（与 golden 不符）'
+    print('tool gates match golden: passed', flush=True)
+
+    keys = root / 'keys'
+    key_sources = [path for path in sources if path.split('/')[-1] != 'ui.c']
+    subprocess.run([cc, *flags, '-o', str(keys), 'test/test_keys.c',
+                    *key_sources, '-lm'], check=True)
+    got = subprocess.run([str(keys), str(root / 'keys-work')], check=True,
+                         capture_output=True, text=True)
+    want = Path('test/test_keys.golden').read_text()
+    assert got.stdout == want, '按键分派行为变了（与 golden 不符）'
+    print('key dispatch match golden: passed', flush=True)
+
     reader = root / 'reader'
     subprocess.run([cc, *flags, '-o', reader, 'test/test_read_file_limited.c', 'src/util.c'], check=True)
     subprocess.run([reader], check=True)
