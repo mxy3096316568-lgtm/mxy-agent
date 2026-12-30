@@ -588,6 +588,63 @@ static int read_trusted(Config *c, int require_file) {
                   require_file, 0);
 }
 
+/* 9.1.29：把引号字符删掉、内容留着 —— `rm '-rf' foo` 去掉引号就是 rm -rf foo */
+static char *删引号(const char *s) {
+    if (!s) return NULL;
+    StrBuf sb;
+    sb_init(&sb);
+    for (const char *p = s; *p; p++)
+        if (*p != '\'' && *p != '"') sb_append_char(&sb, *p);
+    return sb_take(&sb);
+}
+
+/* 9.1.29：按段看首词，首词是 rm 且同时带 -r/-R 和 -f → 危险。
+ * `-rf` / `-r -f` / `-fr` 都算；`rm -r foo`（不强制）不算。 */
+static int rm_递归强制(const char *s) {
+    if (!s) return 0;
+    char *copy = str_dup(s);
+    if (!copy) return 0;
+    int 命中 = 0;
+    char *seg = copy;
+    for (;;) {
+        char *nxt = NULL;
+        for (char *p = seg; *p; p++) {
+            if (*p == ';' || *p == '\n' || *p == '|' || *p == '&') {
+                *p = '\0';
+                nxt = p + 1;
+                break;
+            }
+        }
+        const char *w = seg;
+        while (*w == ' ' || *w == '\t') w++;
+        size_t n = 0;
+        while (w[n] && w[n] != ' ' && w[n] != '\t') n++;
+        if (n == 2 && !strncmp(w, "rm", 2)) {
+            int 有r = 0, 有f = 0;
+            const char *q = w;
+            while (*q) {
+                while (*q == ' ' || *q == '\t') q++;
+                if (!*q) break;
+                const char *e = q;
+                while (*e && *e != ' ' && *e != '\t') e++;
+                size_t m = (size_t)(e - q);
+                if (m >= 2 && q[0] == '-') {
+                    for (size_t k = 1; k < m; k++) {
+                        if (q[k] == 'r' || q[k] == 'R') 有r = 1;
+                        if (q[k] == 'f') 有f = 1;
+                    }
+                }
+                q = e;
+            }
+            if (有r && 有f) { 命中 = 1; break; }
+        }
+        if (!nxt) break;
+        seg = nxt;
+    }
+    free(copy);
+    return 命中;
+}
+
 int config_is_dangerous(const Config *c, const char *command) {
     if (!command) return 0;
     /*
@@ -607,17 +664,60 @@ int config_is_dangerous(const Config *c, const char *command) {
             if (strcasestr(q, 兜底危险命令[i])) { 命中 = 1; break; }
         }
     }
+    /* 9.1.29：引号会把字面串拆开（`rm '-rf' foo`、`r""m -rf`）→ 删掉引号再规范化比一遍，
+     * 任一命中即危险；再兜一条按语义的：首词 rm 且同时带 -r/-R 和 -f。 */
+    if (!命中) {
+        char *去引号 = 删引号(command);
+        if (去引号) {
+            char *再命 = 命令规范化(去引号);
+            const char *q2 = 再命 ? 再命 : 去引号;
+            if (c->dangerous) {
+                for (int i = 0; i < c->dangerous_count; i++)
+                    if (strcasestr(q2, c->dangerous[i])) { 命中 = 1; break; }
+            } else {
+                for (int i = 0; i < DANGER_FALLBACK_COUNT; i++)
+                    if (strcasestr(q2, 兜底危险命令[i])) { 命中 = 1; break; }
+            }
+            if (!命中 && rm_递归强制(q2)) 命中 = 1;
+            free(再命);
+            free(去引号);
+        }
+    }
     free(命);
     return 命中;
 }
 
 int config_is_trusted(const Config *c, const char *command) {
-    if (!c || !command || !c->trusted) return 0;
-    const char *p = command;
-    while (*p == ' ' || *p == '\t') p++;
-    for (int i = 0; i < c->trusted_count; i++) {
-        size_t n = strlen(c->trusted[i]);
-        if (n && !strncmp(p, c->trusted[i], n)) return 1;
+    if (!c || !command || !*command || !c->trusted) return 0;
+    /* 9.1.29：先按 ; | & 换行切段，逐段比前缀；前缀之后必须是空白或结束。
+     * 以前整条只比开头，`curl; rm -rf x` 能配上 `curl` 这条前缀。 */
+    char *copy = str_dup(command);
+    if (!copy) return 0;
+    int 全部受信 = 1;
+    char *seg = copy;
+    for (;;) {
+        char *nxt = NULL;
+        for (char *p = seg; *p; p++) {
+            if (*p == ';' || *p == '\n' || *p == '|' || *p == '&') {
+                *p = '\0';
+                nxt = p + 1;
+                break;
+            }
+        }
+        const char *p = seg;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p) {                       /* 空段（相邻分隔符）不算 */
+            int 这段 = 0;
+            for (int i = 0; i < c->trusted_count; i++) {
+                size_t n = strlen(c->trusted[i]);
+                if (!n || strncmp(p, c->trusted[i], n)) continue;
+                if (p[n] == '\0' || p[n] == ' ' || p[n] == '\t') { 这段 = 1; break; }
+            }
+            if (!这段) { 全部受信 = 0; break; }
+        }
+        if (!nxt) break;
+        seg = nxt;
     }
-    return 0;
+    free(copy);
+    return 全部受信;
 }

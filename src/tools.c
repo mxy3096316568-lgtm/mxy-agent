@@ -972,7 +972,9 @@ int command_is_readonly(const char *cmd) {
      * 段首词只看第一个词，`echo $(rm -rf x)` 的首词是 echo，会被误判成只读，
      * 只读模式（/plan、Scout）因此能借 shell 逃出去。含这两种语法直接拒。
      */
-    if (strstr(cmd, "$(") || strchr(cmd, '`') || strstr(cmd, "${")) return 0;
+    /* 1.29：进程替换也一并拒，分段逻辑认不出它 */
+    if (strstr(cmd, "$(") || strchr(cmd, '`') || strstr(cmd, "${") ||
+        strstr(cmd, "<(") || strstr(cmd, ">(")) return 0;
     if (literal_inspection(cmd)) return 1;
     if (strstr(cmd, " -delete") || strstr(cmd, " -exec") ||
         strstr(cmd, " -execdir") || strstr(cmd, "--delete")) return 0;
@@ -989,7 +991,9 @@ int command_is_readonly(const char *cmd) {
         char *e = q;
         while (*e && *e != ' ' && *e != '\t' && *e != ';' && *e != '&' && *e != '|') e++;
         size_t len = (size_t)(e - q);
-        if (len == 0) continue;
+        /* 1.29：重定向目标被引号抹成空白时长度是 0，以前当成没写东西放过。 */
+        /* 长度 0 一样按写处理，宁可保守判成写。 */
+        if (len == 0) { 只读 = 0; }
         if (len == 9 && !strncmp(q, "/dev/null", 9)) continue;
         /*
          * 8.4.44：任何写到真实文件的重定向都不算只读。
@@ -1093,6 +1097,9 @@ static int kernel_lock_hit_原样(const char *cmd) {
     /* Inspection of protected paths is limited to literal read-only forms,
      * including when the file name itself was quoted in the command. */
     if (读法绕闸(cmd)) { free(bare); return 1; }
+    /* 1.29：去引号副本把引号里的路径抹成空白，拿原文再查一遍。
+     * 只读命令照样放行；非只读又点了保护路径就拦。 */
+    if (含保护标记(cmd) && !command_is_readonly(cmd)) { free(bare); return 1; }
     int 碰 = 含保护标记(bare);
     if (!碰) { free(bare); return 0; }
 
