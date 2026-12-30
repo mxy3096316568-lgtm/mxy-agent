@@ -250,7 +250,11 @@ int main(int argc, char **argv) {
     assert(session_save(s) == 0 && !s->保存待重试);
     assert(session_load(s, "A") == 0);
     cJSON *last = cJSON_GetArrayItem(s->messages, cJSON_GetArraySize(s->messages) - 1);
-    assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(last, "content")), "unsaved draft fixture"));
+    {   /* 9.1.27 起 user 消息前带 [当前工程：…]/[现在：…]，只认末尾正文 */
+        const char *c = cJSON_GetStringValue(cJSON_GetObjectItem(last, "content"));
+        size_t n = strlen("unsaved draft fixture");
+        assert(c && strlen(c) >= n && !strcmp(c + strlen(c) - n, "unsaved draft fixture"));
+    }
     test_concurrent(s, path);
     char *latest = read_file(path, NULL); assert(latest);
     cJSON_InitHooks(&hooks);

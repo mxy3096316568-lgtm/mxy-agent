@@ -33,7 +33,8 @@ typedef struct {
     int    input_tokens;
     int    output_tokens;
     int    cached_tokens;
-    int    input_tokens_known, output_tokens_known, cached_tokens_known;
+    int    reasoning_tokens;   /* 思考 token（服务端回了才有） */
+    int    input_tokens_known, output_tokens_known, cached_tokens_known, reasoning_tokens_known;
     int    first_token_seen;
 
     double first_token_sec;   /* 首字耗时 */

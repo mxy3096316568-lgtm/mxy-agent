@@ -127,6 +127,7 @@ void  free_list(char **list, int count);
 
 void time_now_str(char *buf, size_t size);        /* 2026-12-08 03:56:00 */
 void time_now_compact(char *buf, size_t size);    /* 20261208-035600 */
+char *time_now_short(void);                      /* 新分配："2026-12-08 周二 03:56" */
 double time_now_epoch(void);                     /* Unix 时间戳，含小数秒 */
 #define MXY_MESSAGE_TIMESTAMP "时间戳"             /* 会话消息的本地字段 */
 

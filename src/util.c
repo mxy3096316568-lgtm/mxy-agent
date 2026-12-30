@@ -370,7 +370,7 @@ const char *find_curl(const char *override) {
     }
     if (选中的[0]) return 选中的;
 
-    const char *候选[7];
+    const char *候选[14];
     int n = 0;
     char prefix_path[512], private_path[512];
     const char *prefix = getenv("PREFIX");
@@ -380,6 +380,24 @@ const char *find_curl(const char *override) {
        候选[n++] = prefix_path;
     }
    候选[n++] = "curl";
+    /* 私有 curl：安装器装到 $prefix/libexec/mxy-curl-<版本>/，版本号随包走，
+       所以别写死，扫一遍 libexec 挑出 mxy-curl-* 前缀的目录。 */
+    static char 私有候选[4][512];
+    int 私有数 = 0;
+    char libexec[512];
+    snprintf(libexec, sizeof(libexec), "%s/libexec", prefix);
+    DIR *d = opendir(libexec);
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL && 私有数 < 4) {
+            if (strncmp(e->d_name, "mxy-curl-", 9) != 0) continue;
+            snprintf(私有候选[私有数], sizeof(私有候选[0]), "%s/%s/run", libexec, e->d_name);
+            if (access(私有候选[私有数], X_OK) != 0) continue;
+            私有数++;
+        }
+        closedir(d);
+    }
+    for (int i = 0; i < 私有数; i++) 候选[n++] = 私有候选[i];
     snprintf(private_path, sizeof(private_path), "%s/libexec/mxy-curl-8.4.12/run", prefix);
     候选[n++] = private_path;
    候选[n++] = "/usr/bin/curl";
@@ -571,6 +589,20 @@ void time_now_compact(char *buf, size_t size) {
     struct tm tm;
     localtime_r(&t, &tm);
     strftime(buf, size, "%Y%m%d-%H%M%S", &tm);
+}
+
+/* 2026-12-08 周二 03:56 —— 附在每轮 user 消息前，省掉 AI 查时间的工具调用 */
+char *time_now_short(void) {
+    static const char *周[] = {"日", "一", "二", "三", "四", "五", "六"};
+    time_t t = time(NULL);
+    struct tm tm;
+    localtime_r(&t, &tm);
+    char *out = malloc(64);
+    if (!out) return str_dup("");
+    snprintf(out, 64, "%04d-%02d-%02d 周%s %02d:%02d",
+             tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+             周[tm.tm_wday % 7], tm.tm_hour, tm.tm_min);
+    return out;
 }
 
 double time_now_epoch(void) {

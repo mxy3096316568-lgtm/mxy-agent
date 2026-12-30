@@ -699,6 +699,16 @@ static int Python写点名(const char *code) {
     return 0;
 }
 
+/* args[key] 是数组时，逐个元素过一遍凭据判定（path 单个那条闸管不到数组） */
+static int 数组碰凭据(cJSON *args, const char *key) {
+    cJSON *arr = args ? cJSON_GetObjectItemCaseSensitive(args, key) : NULL;
+    if (!cJSON_IsArray(arr)) return 0;
+    cJSON *it = NULL;
+    cJSON_ArrayForEach(it, arr)
+        if (cJSON_IsString(it) && it->valuestring && 密钥路径(it->valuestring)) return 1;
+    return 0;
+}
+
 /* 返回非 NULL = 硬拒，字符串就是给模型看的话 */
 /* 逐字沿用改前的分支主体（9.1.14 起只由 防注入闸() 在表里标了 防注入 的工具上调用） */
 static char *防注入分派(Session *s, const char *name, cJSON *args) {
@@ -727,9 +737,10 @@ static char *防注入分派(Session *s, const char *name, cJSON *args) {
     if (!strcmp(name, "读文件") || !strcmp(name, "列目录") ||
         !strcmp(name, "看图") || !strcmp(name, "搜内容")) {
         const char *p = arg_str(args, "path", "");
-        if (密钥路径(p))
+        if (密钥路径(p) || 数组碰凭据(args, "paths"))
             return str_dup("拒绝：凭据区不可读。");
-        if (!strcmp(name, "搜内容") && 密钥路径(arg_str(args, "keyword", "")))
+        if (!strcmp(name, "搜内容") &&
+            (密钥路径(arg_str(args, "keyword", "")) || 数组碰凭据(args, "keywords")))
             return str_dup("拒绝：不许拿关键词去捞凭据。");
         return NULL;
     }

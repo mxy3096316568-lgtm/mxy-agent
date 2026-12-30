@@ -27,6 +27,25 @@ int main(int argc, char **argv) {
     free(result);
     cJSON_Delete(args);
 
+    /* 9.1.22（批 6-2）：批量读 —— 一个路径不存在，其余照常返回 */
+    {
+        const Tool *r = tool_find("读文件");
+        assert(r);
+        cJSON *b = cJSON_CreateObject();
+        cJSON *arr = cJSON_CreateArray();
+        cJSON_AddItemToArray(arr, cJSON_CreateString("测试.txt"));
+        cJSON_AddItemToArray(arr, cJSON_CreateString("不存在的文件.txt"));
+        cJSON_AddItemToObject(b, "paths", arr);
+        assert(tool_validate("读文件", b));
+        char *got = r->run(&cfg, b, NULL);
+        assert(strstr(got, "=== 测试.txt ==="));
+        assert(strstr(got, "=== 不存在的文件.txt ==="));
+        assert(strstr(got, "读不了这个文件"));
+        assert(strstr(got, "A\n"));   /* 另一个照样返回 */
+        free(got);
+        cJSON_Delete(b);
+    }
+
     const Tool *automation = tool_find("自动化");
     assert(automation);
     args = cJSON_CreateObject();

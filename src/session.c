@@ -63,6 +63,8 @@ void 写用量日志(const Session *s, const LLMResult *r) {
     cJSON_AddNumberToObject(o, "prompt_tokens", r->input_tokens);
     cJSON_AddNumberToObject(o, "completion_tokens", r->output_tokens);
     cJSON_AddNumberToObject(o, "cached_tokens", r->cached_tokens_known ? r->cached_tokens : 0);
+    cJSON_AddNumberToObject(o, "reasoning_tokens",
+                            r->reasoning_tokens_known ? r->reasoning_tokens : 0);
     cJSON_AddNumberToObject(o, "turn", s->已用轮数);
     cJSON_AddStringToObject(o, "session", s->sid);
     /* 本批工具调用数：量化「一轮里一次发了几个工具」。1 = 单发（费钱）。 */
@@ -1952,10 +1954,11 @@ char *session_take_last_user(Session *s) {
 
     char *text = message_text(cJSON_GetArrayItem(s->messages, idx));
     if (!text) return NULL;
-    /* 当时附在前面的「[当前工程：…]」那行去掉，重发时内核会自己再加 */
-    if (str_starts(text, "[当前工程：")) {
+    /* 当时附在前面的「[当前工程：…]」「[现在：…]」去掉，重发时内核会自己再加 */
+    while (str_starts(text, "[当前工程：") || str_starts(text, "[现在：")) {
         char *nl = strchr(text, '\n');
-        if (nl) memmove(text, nl + 1, strlen(nl + 1) + 1);
+        if (!nl) break;
+        memmove(text, nl + 1, strlen(nl + 1) + 1);
     }
     {
         char *t2 = str_trim_inplace(text);
@@ -1973,6 +1976,11 @@ void session_clear_images(Session *s) {
     if (!s || !s->待发图片) return;
     cJSON_Delete(s->待发图片);
     s->待发图片 = NULL;
+}
+
+int session_pending_image_count(Session *s) {
+    if (!s || !s->待发图片) return 0;
+    return 数图片片段(s->待发图片);
 }
 
 static const char *图片类型(const unsigned char *p, size_t n) {
@@ -2103,6 +2111,11 @@ int 开场准备(Session *s, const char *input) {
     sb_init(&ub);
     if (s->当前工程[0]) {
         sb_printf(&ub, "[当前工程：%s]\n", s->当前工程);
+    }
+    {
+        char *时 = time_now_short();
+        sb_printf(&ub, "[现在：%s]\n", 时);
+        free(时);
     }
     sb_append(&ub, input);
 

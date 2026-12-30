@@ -2826,7 +2826,7 @@ static void 附加图片(TUI *t, const char *arg) {
     char err[256];
     if (session_attach_image(t->sess, path, err, sizeof(err)) == 0) {
         char buf[512];
-        int n = t->sess->待发图片 ? cJSON_GetArraySize(t->sess->待发图片) : 0;
+        int n = session_pending_image_count(t->sess);
         snprintf(buf, sizeof(buf), "系统: 已附加图片（共 %d 张），下一条消息一起发送：%s", n, path);
         加折行(t, "", buf, COL_SYS);
     } else {

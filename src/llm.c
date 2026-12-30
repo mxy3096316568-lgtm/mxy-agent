@@ -728,6 +728,13 @@ static void 处理用量(cJSON *chunk, LLMResult *r) {
     r->cached_tokens_known = r->input_tokens_known && 读计数(cached, &r->cached_tokens)
                           && r->cached_tokens <= r->input_tokens;
     if (!r->cached_tokens_known) r->cached_tokens = 0;
+
+    /* 思考 token：服务端没回这个字段就记 0，不猜 */
+    cJSON *ctd = cJSON_GetObjectItem(usage, "completion_tokens_details");
+    cJSON *rtk = cJSON_GetObjectItem(ctd, "reasoning_tokens");
+    r->reasoning_tokens_known = r->output_tokens_known && 读计数(rtk, &r->reasoning_tokens)
+                             && r->reasoning_tokens <= r->output_tokens;
+    if (!r->reasoning_tokens_known) r->reasoning_tokens = 0;
 }
 
 /* ============================================================
