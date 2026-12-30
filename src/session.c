@@ -1954,10 +1954,11 @@ char *session_take_last_user(Session *s) {
 
     char *text = message_text(cJSON_GetArrayItem(s->messages, idx));
     if (!text) return NULL;
-    /* 当时附在前面的「[当前工程：…]」那行去掉，重发时内核会自己再加 */
-    if (str_starts(text, "[当前工程：")) {
+    /* 当时附在前面的「[当前工程：…]」「[现在：…]」去掉，重发时内核会自己再加 */
+    while (str_starts(text, "[当前工程：") || str_starts(text, "[现在：")) {
         char *nl = strchr(text, '\n');
-        if (nl) memmove(text, nl + 1, strlen(nl + 1) + 1);
+        if (!nl) break;
+        memmove(text, nl + 1, strlen(nl + 1) + 1);
     }
     {
         char *t2 = str_trim_inplace(text);
@@ -2110,6 +2111,11 @@ int 开场准备(Session *s, const char *input) {
     sb_init(&ub);
     if (s->当前工程[0]) {
         sb_printf(&ub, "[当前工程：%s]\n", s->当前工程);
+    }
+    {
+        char *时 = time_now_short();
+        sb_printf(&ub, "[现在：%s]\n", 时);
+        free(时);
     }
     sb_append(&ub, input);
 

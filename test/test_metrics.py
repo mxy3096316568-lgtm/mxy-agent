@@ -15,7 +15,7 @@ from test_ui import Terminal
 class UsageServer(BaseHTTPRequestHandler):
     def do_POST(self):
         req = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-        mode = req['messages'][-1]['content']
+        mode = str(req['messages'][-1]['content']).rsplit('\n', 1)[-1]
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.end_headers()

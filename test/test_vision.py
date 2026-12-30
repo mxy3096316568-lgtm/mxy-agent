@@ -116,7 +116,7 @@ int main(int argc, char **argv) {{
         body = json.loads(caught.read_text())
         parts = body['messages'][-1]['content']
         assert body['model'] == 'vl-fixture'
-        assert parts[0] == {'type': 'text', 'text': '这张图里是什么'}, parts[0]
+        assert parts[0]['type'] == 'text' and parts[0]['text'].endswith('这张图里是什么'), parts[0]
         url = parts[1]['image_url']['url']
         head, payload = url.split(',', 1)
         assert head == 'data:image/png;base64', head

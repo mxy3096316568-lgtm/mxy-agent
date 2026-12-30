@@ -171,6 +171,8 @@ int session_reset(Session *s) {
     snprintf(next.当前工程, sizeof(next.当前工程), "%s", s->当前工程);
     清空观测状态();
     cJSON_Delete(s->messages);
+    /* 9.1.30：跟 session_free 一样，待发图片也要释放并置空（next 里是 NULL） */
+    if (s->待发图片) cJSON_Delete(s->待发图片);
     free(s->折卡);
     *s = next;
     return 0;

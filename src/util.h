@@ -21,6 +21,9 @@ typedef struct {
     size_t cap;
 } StrBuf;
 
+/* 9.1.30：致命退出（OOM）前收拾现场的钩子，main 里挂上 term_restore_now */
+extern void (*g_mxy_fatal_cleanup)(void);
+
 void  sb_init(StrBuf *sb);
 void  sb_free(StrBuf *sb);
 void  sb_clear(StrBuf *sb);
@@ -127,6 +130,7 @@ void  free_list(char **list, int count);
 
 void time_now_str(char *buf, size_t size);        /* 2026-12-08 03:56:00 */
 void time_now_compact(char *buf, size_t size);    /* 20261208-035600 */
+char *time_now_short(void);                      /* 新分配："2026-12-08 周二 03:56" */
 double time_now_epoch(void);                     /* Unix 时间戳，含小数秒 */
 #define MXY_MESSAGE_TIMESTAMP "时间戳"             /* 会话消息的本地字段 */
 

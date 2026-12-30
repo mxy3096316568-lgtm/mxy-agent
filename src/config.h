@@ -19,6 +19,9 @@
 /* 默认工作区。唯一写死的地方，别处一律用宏或用 cfg->workspace。 */
 #define MXY_DEFAULT_WORKSPACE "/sdcard/MXY"
 
+/* 交接文档注入上限（字节）的唯一数值来源；memory.c 回退也用这个宏 */
+#define MXY_DEFAULT_HANDOFF_MAX_BYTES 12000
+
 typedef struct {
     /* 模型 */
     char api_key[512];

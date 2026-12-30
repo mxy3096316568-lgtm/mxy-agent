@@ -41,6 +41,9 @@ void sb_free(StrBuf *sb) {
     sb->cap = 0;
 }
 
+/* 9.1.30：OOM 退出前的收尾钩子；main 里指向 term_restore_now，没挂就跳过 */
+void (*g_mxy_fatal_cleanup)(void) = NULL;
+
 void sb_clear(StrBuf *sb) {
     sb->len = 0;
     if (sb->data) sb->data[0] = '\0';
@@ -52,7 +55,11 @@ void sb_reserve(StrBuf *sb, size_t need) {
     while (cap < need) cap *= 2;
     char *p = realloc(sb->data, cap);
     if (!p) {
+        /* 9.1.30：raw/alt 模式下直接 exit 会把终端留在乱七八糟的状态，
+         * 退出前调一次收尾钩子（main 里指向 term_restore_now）。
+         * 用函数指针、不直接调：测试会单独链接 util.c，缺符号就编不过。 */
         fprintf(stderr, "内存不够了\n");
+        if (g_mxy_fatal_cleanup) g_mxy_fatal_cleanup();
         exit(1);
     }
     sb->data = p;
@@ -163,6 +170,14 @@ char *read_file_limited(const char *path, size_t max_bytes,
 }
 
 char *read_file(const char *path, size_t *out_len) {
+    /* 9.1.30：整读加个上限（64MB），超了直接报错，不硬读进内存 */
+    struct stat st;
+    if (stat(path, &st) == 0 && S_ISREG(st.st_mode) &&
+        (unsigned long long)st.st_size > 64ULL * 1024ULL * 1024ULL) {
+        errno = EFBIG;
+        if (out_len) *out_len = 0;
+        return NULL;
+    }
     return read_file_limited(path, (size_t)-1, out_len, NULL);
 }
 
@@ -370,7 +385,7 @@ const char *find_curl(const char *override) {
     }
     if (选中的[0]) return 选中的;
 
-    const char *候选[7];
+    const char *候选[14];
     int n = 0;
     char prefix_path[512], private_path[512];
     const char *prefix = getenv("PREFIX");
@@ -380,6 +395,24 @@ const char *find_curl(const char *override) {
        候选[n++] = prefix_path;
     }
    候选[n++] = "curl";
+    /* 私有 curl：安装器装到 $prefix/libexec/mxy-curl-<版本>/，版本号随包走，
+       所以别写死，扫一遍 libexec 挑出 mxy-curl-* 前缀的目录。 */
+    static char 私有候选[4][512];
+    int 私有数 = 0;
+    char libexec[512];
+    snprintf(libexec, sizeof(libexec), "%s/libexec", prefix);
+    DIR *d = opendir(libexec);
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL && 私有数 < 4) {
+            if (strncmp(e->d_name, "mxy-curl-", 9) != 0) continue;
+            snprintf(私有候选[私有数], sizeof(私有候选[0]), "%s/%s/run", libexec, e->d_name);
+            if (access(私有候选[私有数], X_OK) != 0) continue;
+            私有数++;
+        }
+        closedir(d);
+    }
+    for (int i = 0; i < 私有数; i++) 候选[n++] = 私有候选[i];
     snprintf(private_path, sizeof(private_path), "%s/libexec/mxy-curl-8.4.12/run", prefix);
     候选[n++] = private_path;
    候选[n++] = "/usr/bin/curl";
@@ -573,6 +606,20 @@ void time_now_compact(char *buf, size_t size) {
     strftime(buf, size, "%Y%m%d-%H%M%S", &tm);
 }
 
+/* 2026-12-08 周二 03:56 —— 附在每轮 user 消息前，省掉 AI 查时间的工具调用 */
+char *time_now_short(void) {
+    static const char *周[] = {"日", "一", "二", "三", "四", "五", "六"};
+    time_t t = time(NULL);
+    struct tm tm;
+    localtime_r(&t, &tm);
+    char *out = malloc(64);
+    if (!out) return str_dup("");
+    snprintf(out, 64, "%04d-%02d-%02d 周%s %02d:%02d",
+             tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+             周[tm.tm_wday % 7], tm.tm_hour, tm.tm_min);
+    return out;
+}
+
 double time_now_epoch(void) {
     struct timespec now;
     if (clock_gettime(CLOCK_REALTIME, &now) != 0) return (double)time(NULL);
@@ -628,7 +675,8 @@ int display_width(const char *s) {
     if (!s) return 0;
     const unsigned char *p = (const unsigned char *)s;
     while (*p) {
-        int n = utf8_char_len(*p);
+        /* 9.1.30：用 utf8_next 校验剩余字节，末尾被截断的汉字只吃 1 字节，不越界读 */
+        int n = utf8_next(p);
         if (n == 1) {
             w += 1;
         } else if (n == 2) {

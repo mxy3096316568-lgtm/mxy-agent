@@ -140,7 +140,7 @@ def run_tests(build):
         tty.finish(128 + signal.SIGTERM)
     saved = [json.loads(p.read_text())['消息'] for p in (workspace / '.会话').glob('*.json')]
     assert saved and all(isinstance(history, list) for history in saved)
-    assert any(any(m.get('content') == 'busy-utterance' for m in history) for history in saved)
+    assert any(any((m.get('content') or '').endswith('busy-utterance') for m in history) for history in saved)
 
 
 if __name__ == '__main__':

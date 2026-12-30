@@ -185,7 +185,12 @@ int memory_prune_locks(const Config *cfg, int *活锁) {
         long pid = (r > 0) ? strtol(buf, NULL, 10) : -1;
 
         if (!pid_alive(pid)) {
-            if (unlink(path) == 0) 删++;
+            /* 9.1.30：删之前确认路径上还是我们锁住的这个 inode，
+             * 免得删掉别人刚新建的锁文件（那才是真正的竞态来源） */
+            struct stat fst, pst;
+            if (fstat(fd, &fst) == 0 && stat(path, &pst) == 0 &&
+                fst.st_dev == pst.st_dev && fst.st_ino == pst.st_ino &&
+                unlink(path) == 0) 删++;
         } else if (pid == (long)getpid()) {
             /*
              * pid 是本进程：说明这把锁是这条命令自己刚写的（每次
@@ -255,22 +260,14 @@ cJSON *memory_load_locked(const Config *cfg, const char *sid, struct stat *versi
     char path[MAX_PATH_LEN * 2];
     if (会话路径(cfg, sid, path, sizeof(path))) return NULL;
 
-    /* 记住锁文件原本在不在：不在的话说明是本函数刚创建的，用完要删掉，
-     * 否则自检每跑一次就给每个会话留一个垃圾锁文件。 */
-    char lock[MAX_PATH_LEN * 2 + 32];
-    int 原本有 = 0;
-    if (snprintf(lock, sizeof(lock), "%s.lock", path) < (int)sizeof(lock)) {
-        原本有 = access(lock, F_OK) == 0;
-    } else {
-        lock[0] = '\0';
-    }
-
+    /*
+     * 9.1.30：这里以前会把自己刚建的 .lock 删掉 —— 删了就会有两个写者
+     * 各锁一个 inode，互斥失效。现在一律留着，复用同一个 inode；
+     * 陈旧锁只在自检开头的 memory_prune_locks() 清一次。
+     */
     int fd = memory_lock_target(path);
     cJSON *root = 宽容加载(cfg, sid);
     memory_unlock_target(fd);
-
-    /* 只在「原本没有 + 锁已释放」时才删，绝不碰别人的锁 */
-    if (!原本有 && lock[0] && fd >= 0) unlink(lock);
 
     /* version 交给调用方时要真实 stat，不能沿用宽容读取里的那次 */
     if (root && version) {
@@ -751,7 +748,8 @@ char *memory_read_handoff(const Config *cfg) {
      * 最该看见的内容切掉，而且被切掉的部分不会有任何提示。
      * 现在默认放宽到 12000，并保留 utf8_safe_len() 保证不切出半个汉字。
      */
-    size_t 上限 = (cfg->handoff_max_bytes > 0) ? (size_t)cfg->handoff_max_bytes : 6000;
+    size_t 上限 = (cfg->handoff_max_bytes > 0) ? (size_t)cfg->handoff_max_bytes
+                                               : (size_t)MXY_DEFAULT_HANDOFF_MAX_BYTES;
     if (strlen(content) > 上限) {
         content[utf8_safe_len(content, 上限)] = '\0';
         char *r = str_dup(content);

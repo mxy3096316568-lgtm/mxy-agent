@@ -147,10 +147,10 @@ CFG="$WORKSPACE/配置/config.txt"
     grep -qE '^[[:space:]]*(PROMPT_AT[[:space:]]*=[[:space:]]*0\.40|CLEAN_AT[[:space:]]*=[[:space:]]*0\.50|ARCHIVE_AT[[:space:]]*=[[:space:]]*0\.65|CLEAN_INTERVAL[[:space:]]*=[[:space:]]*8|MAX_TOOL_OUTPUT[[:space:]]*=[[:space:]]*30000|HANDOFF_EVERY[[:space:]]*=[[:space:]]*5)[[:space:]]*$' "$CFG" || return 0
     _mig="$CFG.migrate.$$"
     awk '
-        /^[ \t]*PROMPT_AT[ \t]*=[ \t]*0\.40[ \t]*$/       { print "PROMPT_AT = 0.55"; next }
-        /^[ \t]*CLEAN_AT[ \t]*=[ \t]*0\.50[ \t]*$/         { print "CLEAN_AT = 0.65"; next }
-        /^[ \t]*ARCHIVE_AT[ \t]*=[ \t]*0\.65[ \t]*$/       { print "ARCHIVE_AT = 0.80"; next }
-        /^[ \t]*CLEAN_INTERVAL[ \t]*=[ \t]*8[ \t]*$/        { print "CLEAN_INTERVAL = 20"; next }
+        /^[ \t]*PROMPT_AT[ \t]*=[ \t]*0\.40[ \t]*$/       { print "PROMPT_AT = 0.90"; next }
+        /^[ \t]*CLEAN_AT[ \t]*=[ \t]*0\.50[ \t]*$/         { print "CLEAN_AT = 0.95"; next }
+        /^[ \t]*ARCHIVE_AT[ \t]*=[ \t]*0\.65[ \t]*$/       { print "ARCHIVE_AT = 0.98"; next }
+        /^[ \t]*CLEAN_INTERVAL[ \t]*=[ \t]*8[ \t]*$/        { print "CLEAN_INTERVAL = 100"; next }
         /^[ \t]*MAX_TOOL_OUTPUT[ \t]*=[ \t]*30000[ \t]*$/  { print "MAX_TOOL_OUTPUT = 15000"; next }
         /^[ \t]*HANDOFF_EVERY[ \t]*=[ \t]*5[ \t]*$/        { print "HANDOFF_EVERY = 0"; next }
         { print }
@@ -370,8 +370,8 @@ CURL =
 #   窗口先为输出预留 1/8，最多预留 8192 token，再应用 CONTEXT_BUDGET 上限。
 #   默认 128K 窗口的有效预算是 122880 token，三档为 67584 / 79872 / 98304。
 #
-#   想更省：0.30 / 0.40 / 0.55（压得更勤）
-#   想多留原文：0.50 / 0.65 / 0.80（更贴近上限）
+#   想更省：0.40 / 0.50 / 0.65（压得更勤）
+#   想多留原文：0.65 / 0.80 / 0.90（更贴近上限）
 #
 # KEEP_TURNS
 #   归档时最近多少轮保留原文。太小会忘事，太大压不下多少；5–15 合适。
