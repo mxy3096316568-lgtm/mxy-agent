@@ -84,6 +84,8 @@ int session_save(Session *s);
 int session_attach_image(Session *s, const char *path, char *err, size_t errlen);
 /* 清除尚未发送的图片。 */
 void session_clear_images(Session *s);
+/* 尚未发送的图片有几张（只数真图片，不含路径标签）。 */
+int session_pending_image_count(Session *s);
 /* 消息的纯文本（content 为字符串或分片数组都适用），返回值需 free。 */
 char *message_text(const cJSON *message);
 

@@ -1977,6 +1977,11 @@ void session_clear_images(Session *s) {
     s->待发图片 = NULL;
 }
 
+int session_pending_image_count(Session *s) {
+    if (!s || !s->待发图片) return 0;
+    return 数图片片段(s->待发图片);
+}
+
 static const char *图片类型(const unsigned char *p, size_t n) {
     if (n >= 8 && !memcmp(p, "\x89PNG\r\n\x1a\n", 8)) return "image/png";
     if (n >= 3 && p[0] == 0xff && p[1] == 0xd8 && p[2] == 0xff) return "image/jpeg";
