@@ -117,10 +117,11 @@ mxy -p --json "说个数字"
 
 ## 4.5 看内核状态（只读，不用解锁）
 
-内核本体受 `KERNEL_LOCK` 保护：**能看不能改**。
+内核本体受 `KERNEL_LOCK` 保护：**能看不能改**。这条对所有代码执行入口都生效 ——
+`执行命令`（shell）、`跑Python`、插件（plugin.json 的 command）一套判定，没有哪条路能绕过去。
 
 - 允许：`ls` / `cat` / `grep` / `stat` / `head` / `wc` / `strings` / `sha256sum` / `file`
-- 拦截：`cp` / `mv` / `rm` / `sed -i` / 重定向写入 / `python3` 写文件
+- 拦截：`cp` / `mv` / `rm` / `sed -i` / 重定向写入 / `python3` 写文件 / 插件命令写文件
 
 排查时最先跑这个：
 
@@ -161,7 +162,7 @@ mxy --接口 --json
 ```
 MXY_CONFIG         指定配置文件
 MXY_DEBUG          打印调试日志
-MXY_KERNEL_UNLOCK  临时解锁内核保护
+MXY_KERNEL_UNLOCK  临时解锁内核保护（只认 1 / on / true / yes / 开，别的值一律不解锁）
 MXY_KIT_LOG        工具包日志
 ```
 

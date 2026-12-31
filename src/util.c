@@ -990,3 +990,21 @@ char *命令展开(const char *cmd, int *不确定) {
     free(去);
     return sb_take(&out);
 }
+
+/* 9.1.32：MXY_KERNEL_UNLOCK 统一判定。
+ * 只认明确的「开」：1 / on / true / yes / 开（不分大小写）。
+ * 空串、"0"、"off"、"no"、别的任何值（连 "2" 也算）一律不放行 ——
+ * 老实现用 getenv()!=NULL 判，随手设个空值就把内核保护全关了。 */
+int kernel_unlock_env(void) {
+    const char *v = getenv("MXY_KERNEL_UNLOCK");
+    if (!v) return 0;
+    while (*v == ' ' || *v == '\t') v++;
+    char buf[16];
+    size_t n = 0;
+    while (*v && *v != ' ' && *v != '\t' && n < sizeof(buf) - 1) buf[n++] = *v++;
+    buf[n] = '\0';
+    while (*v == ' ' || *v == '\t') v++;
+    if (*v) return 0;   /* 后面还跟着别的词，不认 */
+    return str_ieq(buf, "1") || str_ieq(buf, "on") || str_ieq(buf, "true") ||
+           str_ieq(buf, "yes") || !strcmp(buf, "开");
+}

@@ -102,7 +102,14 @@ int main(int argc, char **argv) {{
     assert(session_attach_image(s, argv[2], err, sizeof err) != 0 && strstr(err, "VISION"));
     s->cfg->vision = 1;
     assert(session_attach_image(s, argv[1], err, sizeof err) != 0);
-    assert(session_attach_image(s, "/sdcard/MXY/不存在的图片.png", err, sizeof err) != 0);
+    /* 9.1.32：不写死 /sdcard/MXY —— 临时目录下造一个不存在的路径就行 */
+    {{
+        char missing[512];
+        const char *td = getenv("TMPDIR");
+        if (!td || !*td) td = "/tmp";
+        snprintf(missing, sizeof missing, "%s/mxy-不存在的图片.png", td);
+        assert(session_attach_image(s, missing, err, sizeof err) != 0);
+    }}
     session_free(s); config_free(&cfg);
     puts("vision probe ok");
     return 0;

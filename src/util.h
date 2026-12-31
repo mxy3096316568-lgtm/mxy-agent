@@ -178,6 +178,9 @@ size_t utf8_safe_len(const char *s, size_t max_bytes);
 
 void log_debug(const char *fmt, ...);
 
+/* MXY_KERNEL_UNLOCK 是否明确表示「开」（1/on/true/yes/开） */
+int kernel_unlock_env(void);
+
 /* 把非法 UTF-8 字节替换成 ?（新分配） */
 char *utf8_清洗(const char *in);
 

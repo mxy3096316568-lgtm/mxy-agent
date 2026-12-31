@@ -604,7 +604,9 @@ cJSON *memory_list_sessions(const Config *cfg) {
     int n = 0;
     if (list_dir(dir, &names, &n) != 0) return arr;
 
+    /* 9.1.32：calloc 失败要收手 —— 以前没判空，items[i] 直接写就崩 */
     cJSON **items = calloc((size_t)(n > 0 ? n : 1), sizeof(cJSON *));
+    if (!items) { free_list(names, n); return arr; }
     int 有效 = 0;
 
     for (int i = 0; i < n; i++) {
@@ -620,6 +622,7 @@ cJSON *memory_list_sessions(const Config *cfg) {
         if (!root) continue;
 
         cJSON *item = cJSON_CreateObject();
+        if (!item) { cJSON_Delete(root); continue; }
 
         /* sid = 去掉 .json */
         char sid[256];
@@ -756,7 +759,7 @@ char *memory_read_handoff(const Config *cfg) {
         free(content);
         StrBuf sb;
         sb_init(&sb);
-        sb_append(&sb, r);
+        sb_append(&sb, r ? r : "");
         sb_printf(&sb, "\n...（交接文档超过 %zu 字节，已截断）", 上限);
         free(r);
         return sb_take(&sb);

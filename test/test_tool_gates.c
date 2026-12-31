@@ -104,6 +104,17 @@ int main(void) {
             printf("KERNEL_LOCK 漏了 >& / env 组合\n");
             return 1;
         }
+        /* 9.1.32：Python 也是代码执行入口，写内核本体必须被 KERNEL_LOCK 拦住 */
+        if (!kernel_lock_hit("open('src/core.c','w').write('x')") ||
+            !kernel_lock_hit("import shutil; shutil.copy('a','src/tools.c')")) {
+            printf("KERNEL_LOCK 漏了 Python 写保护路径\n");
+            return 1;
+        }
+        /* 只读的 Python 不该被误拦 */
+        if (kernel_lock_hit("print('hello')")) {
+            printf("KERNEL_LOCK 把只读 Python 也拦了\n");
+            return 1;
+        }
         /* 防回归：正常的句柄复制仍然是只读，别把 2>&1 也判成写 */
         if (!command_is_readonly("echo x 2>&1") ||
             !command_is_readonly("strings bin/mxy 2>&1 | head") ||

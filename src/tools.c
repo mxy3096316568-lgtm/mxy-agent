@@ -771,12 +771,17 @@ static int 跑子进程收原文(const char *cmd, const char *cwd, int timeout_s
         if (已收尸 && 读到尾) break;
         fd_set rfds;
         FD_ZERO(&rfds);
-        if (!读到尾) FD_SET(fd, &rfds);
-        int maxfd = 读到尾 ? -1 : fd;
-        if (能读键盘) {
+        /* 9.1.32：fd 越界就别往 fd_set 里塞（跟 llm.c 一致）。
+         * 之前没校验，fd >= FD_SETSIZE 时 FD_SET 越界踩栈。 */
+        int fd能盯 = (!读到尾 && fd >= 0 && fd < FD_SETSIZE);
+        int 键能盯 = (能读键盘 && STDIN_FILENO >= 0 && STDIN_FILENO < FD_SETSIZE);
+        if (fd能盯) FD_SET(fd, &rfds);
+        int maxfd = fd能盯 ? fd : -1;
+        if (键能盯) {
             FD_SET(STDIN_FILENO, &rfds);
             if (STDIN_FILENO > maxfd) maxfd = STDIN_FILENO;
         }
+        if (maxfd < 0) break;
         struct timeval tv = {0, 200000};
 
         int r = select(maxfd + 1, &rfds, NULL, NULL, &tv);
@@ -791,12 +796,12 @@ static int 跑子进程收原文(const char *cmd, const char *cwd, int timeout_s
         }
         if (r == 0) continue;
 
-        if (能读键盘 && FD_ISSET(STDIN_FILENO, &rfds)) {
+        if (键能盯 && FD_ISSET(STDIN_FILENO, &rfds)) {
             if (子进程按键打断(child)) { 出中断 = 1; break; }
             continue;
         }
 
-        if (!FD_ISSET(fd, &rfds)) continue;
+        if (!fd能盯 || !FD_ISSET(fd, &rfds)) continue;
 
         读子进程块(fd, out, 上限, &出截断, &读到尾);
     }
@@ -1152,7 +1157,7 @@ static int 读法绕闸(const char *cmd) {
 
 static int kernel_lock_hit_原样(const char *cmd) {
     if (!cmd || !*cmd) return 0;
-    if (getenv("MXY_KERNEL_UNLOCK")) return 0;
+    if (kernel_unlock_env()) return 0;
 
     char *bare = 去引号副本(cmd);
     /* Inspection of protected paths is limited to literal read-only forms,
@@ -1194,7 +1199,7 @@ static int kernel_lock_hit_原样(const char *cmd) {
 /* 9.1.17（D-06）：入口先规范化，双空格 / $IFS 拆出来的参数都归一 */
 int kernel_lock_hit(const char *cmd) {
     if (!cmd || !*cmd) return 0;
-    if (getenv("MXY_KERNEL_UNLOCK")) return 0;
+    if (kernel_unlock_env()) return 0;
     char *命 = 命令规范化(cmd);
     int 命中 = kernel_lock_hit_原样(命 ? 命 : cmd);
     free(命);
@@ -1228,21 +1233,56 @@ static char *工具_跑Python(const Config *cfg, cJSON *args, void *ctx) {
     if (!*code) return str_dup("代码为空");
     int timeout = arg_int(args, "timeout", 60);
 
-    /* 写到临时文件再跑，避免引号地狱（别写死 /tmp，Termux 没有） */
-    char name[64];
-    snprintf(name, sizeof(name), ".mxy_py_%d.py", (int)getpid());
-    char *tmp = temp_file_path(cfg->workspace, name);
-    if (write_file(tmp, code) != 0) {
+    /* 9.1.32：Python 也是代码执行入口，内核锁要跟 shell 一样过 */
+    if (cfg->kernel_lock && kernel_lock_hit(code)) {
+        StrBuf msg;
+        sb_init(&msg);
+        sb_printf(&msg,
+                  "KERNEL_LOCK 拦截：这段代码会修改程序本体（bin/mxy、src/、deploy.sh 等）。\n"
+                  "只是读一读的写法不受这个限制。\n"
+                  "确实要跑时临时解锁再跑：MXY_KERNEL_UNLOCK=1 <原命令>\n"
+                  "或把配置里的 KERNEL_LOCK 改成 off。");
+        return sb_take(&msg);
+    }
+
+    /* 9.1.32：临时文件走 mkstemp —— 随机名 + 0600 + O_EXCL，
+     * 不跟随已存在的符号链接，也不再按 pid 猜得到文件名。
+     * 内容直接用 fd 写，不经 write_file 二次打开。 */
+    char *tmp = temp_file_path(cfg->workspace, ".mxy_py_XXXXXX");
+    int pfd = mkstemp(tmp);
+    if (pfd < 0) {
         StrBuf msg;
         sb_init(&msg);
         sb_printf(&msg, "写临时文件失败：%s", tmp);
         free(tmp);
         return sb_take(&msg);
     }
+    {
+        const char *w = code;
+        size_t left = strlen(code);
+        while (left > 0) {
+            ssize_t k = write(pfd, w, left);
+            if (k <= 0) {
+                if (k < 0 && errno == EINTR) continue;
+                break;
+            }
+            w += k; left -= (size_t)k;
+        }
+        if (left > 0) {
+            close(pfd); unlink(tmp);
+            StrBuf msg; sb_init(&msg);
+            sb_printf(&msg, "写临时文件失败：%s", tmp);
+            free(tmp);
+            return sb_take(&msg);
+        }
+        close(pfd);
+    }
 
     StrBuf cmd;
     sb_init(&cmd);
-    sb_printf(&cmd, "python3 '%s'", tmp);
+    char *qtmp = sh_quote(tmp);
+    sb_printf(&cmd, "python3 %s", qtmp);
+    free(qtmp);
 
     char *r = 跑命令捕获(cmd.data, cfg->workspace, timeout, cfg->max_tool_output);
     sb_free(&cmd);
@@ -1948,15 +1988,38 @@ void tools_load_plugins(const Config *cfg) {
 
         if (cJSON_IsString(jn) && cJSON_IsString(jc) && jn->valuestring[0]) {
             Plugin *p = &g_plugs[g_plug_n];
+            /* 9.1.32：字段装不下就跳过这个插件，别静默截断。
+             * 命令截断 = 跑的和写的不是同一条命令，最危险。 */
+            const char *desc_s = cJSON_IsString(jd) ? jd->valuestring : "工作区插件";
+            if (strlen(jn->valuestring) >= sizeof(p->name) ||
+                strlen(jc->valuestring) >= sizeof(p->cmd) ||
+                strlen(desc_s) >= sizeof(p->desc)) {
+                log_debug("插件字段过长，已跳过：%s", jn->valuestring);
+                cJSON_Delete(root);
+                free(sub);
+                continue;
+            }
             snprintf(p->name, sizeof(p->name), "%s", jn->valuestring);
             snprintf(p->cmd, sizeof(p->cmd), "%s", jc->valuestring);
-            snprintf(p->desc, sizeof(p->desc), "%s",
-                     cJSON_IsString(jd) ? jd->valuestring : "工作区插件");
+            snprintf(p->desc, sizeof(p->desc), "%s", desc_s);
             p->confirm = cJSON_IsTrue(jf);
             p->params[0] = '\0';
+            int 参数太长 = 0;
             if (jp) {
                 char *js = cJSON_PrintUnformatted(jp);
-                if (js) { snprintf(p->params, sizeof(p->params), "%s", js); free(js); }
+                if (js) {
+                    /* 9.1.32：params 也按同样口径 —— 装不下就跳过，别切一半 */
+                    if (strlen(js) >= sizeof(p->params)) 参数太长 = 1;
+                    else snprintf(p->params, sizeof(p->params), "%s", js);
+                    free(js);
+                }
+            }
+            if (参数太长) {
+                log_debug("插件 params 过长，已跳过：%s", p->name);
+                g_plugs[g_plug_n].name[0] = '\0';
+                cJSON_Delete(root);
+                free(sub);
+                continue;
             }
             if (!p->params[0])
                 snprintf(p->params, sizeof(p->params),
@@ -1978,6 +2041,19 @@ void tools_load_plugins(const Config *cfg) {
 }
 
 int tools_plugin_count(void) { return g_plug_n; }
+
+/* 9.1.32：给防注入闸用 —— 插件是运行期生成的动态工具，不在静态工具特性表里，
+ * 闸那边查不到它就会直接放行。这里把插件命令交出去，让闸按统一口径查。 */
+int tools_plugin_cmd(const char *name, char *out, size_t n) {
+    if (!name || !*name) return 0;
+    for (int i = 0; i < g_plug_n; i++) {
+        if (!strcmp(g_plugs[i].name, name)) {
+            if (out && n > 0) snprintf(out, n, "%s", g_plugs[i].cmd);
+            return 1;
+        }
+    }
+    return 0;
+}
 
 /* 跑一个插件：参数从环境变量进，结果按行返回 */
 static char *工具_跑插件(const Config *cfg, cJSON *args, void *ctx) {

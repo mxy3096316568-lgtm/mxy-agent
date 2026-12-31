@@ -13,7 +13,11 @@ static void write_all(FILE *f, const void *data, size_t len) {
 }
 
 int main(void) {
-    char path[] = "/data/data/com.termux/files/home/tmp/mxy-read-limit-XXXXXX";
+    /* 9.1.32：不写死 Termux 目录 —— 认 TMPDIR，退到底下的 .mxy 临时目录 */
+    const char *tmpdir = getenv("TMPDIR");
+    if (!tmpdir || !*tmpdir) tmpdir = "/tmp";
+    char path[512];
+    snprintf(path, sizeof(path), "%s/mxy-read-limit-XXXXXX", tmpdir);
     int fd = mkstemp(path);
     assert(fd >= 0);
     FILE *f = fdopen(fd, "wb");
