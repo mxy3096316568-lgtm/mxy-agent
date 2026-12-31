@@ -153,7 +153,7 @@ int memory_prune_locks(const Config *cfg, int *活锁) {
     int n = 0;
     if (list_dir(dir, &names, &n) != 0) return 0;
 
-    int 删 = 0;
+    int 清 = 0;   /* 9.1.31（F8）：清掉 pid 的锁文件个数（不再删文件） */
     for (int i = 0; i < n; i++) {
         size_t len = strlen(names[i]);
         if (len < 6 || strcmp(names[i] + len - 5, ".lock")) continue;
@@ -185,12 +185,12 @@ int memory_prune_locks(const Config *cfg, int *活锁) {
         long pid = (r > 0) ? strtol(buf, NULL, 10) : -1;
 
         if (!pid_alive(pid)) {
-            /* 9.1.30：删之前确认路径上还是我们锁住的这个 inode，
-             * 免得删掉别人刚新建的锁文件（那才是真正的竞态来源） */
-            struct stat fst, pst;
-            if (fstat(fd, &fst) == 0 && stat(path, &pst) == 0 &&
-                fst.st_dev == pst.st_dev && fst.st_ino == pst.st_ino &&
-                unlink(path) == 0) 删++;
+            /* 9.1.31（F8）：不再 unlink 锁文件 ——
+             * 只要 unlink，就有「A 持锁时文件被删 → B、C 各持一把同名不同 inode 的锁」
+             * 这条经典竞态（审查 9.1.30 第 8 条）。锁文件的职责只是当互斥载体，
+             * 内容只是给排查用的 pid，所以这里只把 pid 字段清空（truncate 到 0），
+             * 文件留在原地，inode 永远不变。下次拿锁会重写 pid。 */
+            if (ftruncate(fd, 0) == 0) 清++;
         } else if (pid == (long)getpid()) {
             /*
              * pid 是本进程：说明这把锁是这条命令自己刚写的（每次
@@ -204,7 +204,7 @@ int memory_prune_locks(const Config *cfg, int *活锁) {
         close(fd);
     }
     free_list(names, n);
-    return 删;
+    return 清;
 }
 
 /*

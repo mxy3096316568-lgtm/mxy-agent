@@ -78,6 +78,41 @@ int main(void) {
             cJSON_Delete(a);
         }
     }
+    /* ---- 9.1.31（F5）安全回归：审查 9.1.30 第 2 条的两类组合绕过 ----
+     * 这 4 条不是防注入闸拦的，是「只读判定 + KERNEL_LOCK」拦的，
+     * 所以不放进上面的反例表（那张表测的是防注入闸），单独断言。
+     * 修之前：只读=1、KERNEL_LOCK=0 → 命令放行，源文件真被删。 */
+    {
+        static const char *要拦[] = {
+            "echo x >& 'src/core.c'",
+            "echo x >& '配置/config.txt'",
+            "env rm 'src/core.c'",
+            "env rm -r -f 'src/core.c'",
+            "env FOO=1 rm 'src/core.c'",   /* 赋值式包装：剥不掉就一律当非只读 */
+            "sudo rm 'src/core.c'",
+        };
+        for (int i = 0; i < (int)(sizeof(要拦) / sizeof(要拦[0])); i++) {
+            if (command_is_readonly(要拦[i])) {
+                printf("只读判定漏了：%s\n", 要拦[i]);
+                return 1;
+            }
+        }
+        /* 这三条点了保护路径，必须被 KERNEL_LOCK 拦住 */
+        if (!kernel_lock_hit("echo x >& 'src/core.c'") ||
+            !kernel_lock_hit("env rm 'src/core.c'") ||
+            !kernel_lock_hit("env rm -r -f 'src/core.c'")) {
+            printf("KERNEL_LOCK 漏了 >& / env 组合\n");
+            return 1;
+        }
+        /* 防回归：正常的句柄复制仍然是只读，别把 2>&1 也判成写 */
+        if (!command_is_readonly("echo x 2>&1") ||
+            !command_is_readonly("strings bin/mxy 2>&1 | head") ||
+            !command_is_readonly("cat src/core.c")) {
+            printf("只读判定收得太紧了：2>&1 / cat 被误判\n");
+            return 1;
+        }
+    }
+
     session_free(s);
     return 0;
 }

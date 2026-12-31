@@ -32,7 +32,7 @@ class UsageServer(BaseHTTPRequestHandler):
 
 def panel(tty, mode):
     tty.expect({'zero':'未命中 21.5K','hit':'未命中 1.5K','missing':'未命中 —'}[mode])
-    for item in ['21.5K/200.0K', '10.8%', 'test-model', '输出 42', {'zero':'缓存命中 0.0%','hit':'缓存命中 93.0%','missing':'缓存命中 —'}[mode], '速度 ', ' tok/s', '首字 ', '归档阈值 160.0K', '窗口 1024K']:
+    for item in ['21.5K/200.0K', '10.8%', 'test-model', '输出 42', {'zero':'缓存命中 0.0%','hit':'缓存命中 93.0%','missing':'缓存命中 —'}[mode], '速度 ', ' tok/s', '首字 ', '归档阈值 196.0K', '窗口 1024K']:
         tty.expect(item)
 
 

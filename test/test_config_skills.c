@@ -125,7 +125,9 @@ static void test_config(void) {
     deny_open = NULL;
     const char *bad[] = {"MAX_TURNS=12x", "MAX_TURNS=-1", "MAX_TURNS=1001",
         "CONTEXT_K=999999999999999999999999", "PROMPT_AT=NaN", "ARCHIVE_AT=inf",
-        "PROMPT_AT=0.5abc", "PROMPT_AT=1e-999", "PROMPT_AT=0.70", "ARCHIVE_AT=3",
+        "PROMPT_AT=0.5abc", "PROMPT_AT=1e-999",
+        /* 9.1.31（F4）：0.70 在 CLEAN_AT=0.95 下已经合法，换成真超上限的 0.96 */
+        "PROMPT_AT=0.96", "ARCHIVE_AT=3",
         "AUTO_ALLOW=invalid", "API_KEY=", "WORKSPACE=./absent", "broken line"};
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
         put_config(bad[i]);

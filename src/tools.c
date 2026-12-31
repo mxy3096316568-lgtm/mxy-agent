@@ -838,6 +838,69 @@ static const char *段首词(const char *seg, char *buf, size_t n) {
     }
 }
 
+/*
+ * 9.1.31（F2b）：剥掉段首的透明包装词（env / sudo / exec / nohup / time …），
+ * 返回真实命令的起始位置。
+ *
+ * 返回 NULL = 这层包装剥不掉，调用方应把整条命令当「非只读」。
+ * 为什么要这样：`env` 本身在只读词白名单里，于是
+ *     env rm 'src/core.c'
+ * 的首词是 env → command_is_readonly 返回 1 → KERNEL_LOCK 和防注入闸
+ * 都因为「只读」直接放行，源文件真的被删掉（审查 9.1.30 第 2 条）。
+ *
+ * 只接受「env -i ==」「env ==」「sudo -n ==」这种干净形式；
+ * 带赋值（env FOO=1 rm …）、带取值开关（env -u X rm …）、带 -c 之类的，
+ * 一律返回 NULL —— 认不出来就别猜，宁可判成非只读。
+ */
+static const char *剥包装词(const char *seg) {
+    const char *p = seg;
+    if (!p) return NULL;
+    for (;;) {
+        while (*p == ' ' || *p == '\t' || *p == '\n' ||
+               *p == '(' || *p == '{' || *p == '!') p++;
+        if (!*p) return NULL;
+
+        const char *e = p;
+        while (*e && *e != ' ' && *e != '\t' && *e != '\n' && *e != ';' &&
+               *e != '&' && *e != '|') e++;
+        size_t len = (size_t)(e - p);
+        if (len == 0 || len >= 64) return p;
+
+        /* 9.1.31：不用固定栈缓冲，直接比长度+前缀（扫描基线的 char x[N] 不许涨） */
+        static const char *包装[] = {
+            "env", "sudo", "exec", "nohup", "time", "command",
+            "builtin", "setsid", "nice", "ionice", NULL
+        };
+        int 是包装 = 0;
+        for (int i = 0; 包装[i]; i++)
+            if (strlen(包装[i]) == len && !strncmp(p, 包装[i], len)) { 是包装 = 1; break; }
+        if (!是包装) return p;
+
+        const char *q = e;
+        while (*q == ' ' || *q == '\t') q++;
+        /* 只认 -i / -n 这种单个开关；别的开关（-u X、--preserve-env、
+         * -- 后面的任意东西）认不出来 → 当非只读。 */
+        while (*q == '-') {
+            const char *qe = q;
+            while (*qe && *qe != ' ' && *qe != '\t' && *qe != '\n' && *qe != ';' &&
+                   *qe != '&' && *qe != '|') qe++;
+            size_t flen = (size_t)(qe - q);
+            if (!(flen == 2 && (q[1] == 'i' || q[1] == 'n'))) return NULL;
+            q = qe;
+            while (*q == ' ' || *q == '\t') q++;
+        }
+        if (!*q) return p;      /* 只有 env 自己，没有后面的命令 */
+
+        /* env FOO=1 rm … 这种：赋值夹在中间，别猜，全当非只读 */
+        const char *qe = q;
+        while (*qe && *qe != ' ' && *qe != '\t' && *qe != '\n' && *qe != ';' &&
+               *qe != '&' && *qe != '|') qe++;
+        if (memchr(q, '=', (size_t)(qe - q)) && *q != '=' && *q != '/') return NULL;
+
+        p = q;
+    }
+}
+
 /* 切下一段命令：; 换行 | && 算分隔，单独的 & 和 2>&1 不算 */
 static char *切一段(char *s) {
     if (!s) return NULL;
@@ -987,7 +1050,16 @@ int command_is_readonly(const char *cmd) {
         if (*p != '>') continue;
         char *q = p + 1;
         while (*q == ' ' || *q == '\t') q++;
-        if (*q == '&') continue;                       /* 2>&1 */
+        if (*q == '&') {
+            /* 9.1.31（F2a）：只有 >&1 / >&- 这种才是句柄复制（bash 的 fd 复制）。
+             * >& 后面跟空格/引号/字母是「重定向到文件」：
+             *   echo x >& 'src/core.c'   真的会写盘。
+             * 去引号副本把引号内容抹成空格，所以上面那句到这里 q[1] 是空格
+             * 而不是数字 —— 凡是这里认不出来的，一律按写处理。 */
+            if (q[1] && (isdigit((unsigned char)q[1]) || q[1] == '-')) continue;
+            只读 = 0;
+            continue;
+        }
         char *e = q;
         while (*e && *e != ' ' && *e != '\t' && *e != ';' && *e != '&' && *e != '|') e++;
         size_t len = (size_t)(e - q);
@@ -1010,7 +1082,10 @@ int command_is_readonly(const char *cmd) {
         for (;;) {
             char *nxt = 切一段(seg);
             char 词[64];
-            const char *w = 段首词(seg, 词, sizeof(词));
+            /* 9.1.31（F2b）：先剥掉 env / sudo 这类透明包装词，拿真实首词判 */
+            const char *真 = 剥包装词(seg);
+            const char *w = 真 ? 段首词(真, 词, sizeof(词)) : NULL;
+            if (!真) { 只读 = 0; break; }
             if (w && *w && !是只读词(w)) { 只读 = 0; break; }
             if (!nxt) break;
             seg = nxt;
@@ -1027,7 +1102,8 @@ int command_is_readonly(const char *cmd) {
  * 纯只读（cat/grep/ls）一律放行。
  */
 static const char *点名前缀[] = {
-    "skills/", "配置/", ".termux/hooks", ".bashrc", ".bash_profile", "05-交接/", NULL
+    /* 9.1.31：配置/ 与 05-交接/ 移出（与 guard.c 的三张表同步） */
+    "skills/", ".termux/hooks", ".bashrc", ".bash_profile", NULL
 };
 
 static int 含点名前缀(const char *s) {

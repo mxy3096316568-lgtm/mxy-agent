@@ -633,7 +633,9 @@ static int 密钥路径(const char *s) {
 static int 需用户点名(const char *p) {
     if (!p || !*p) return 0;
     static const char *表[] = {
-        "skills/", "配置/", ".termux/hooks", ".bashrc", ".bash_profile", "05-交接/",
+        /* 9.1.31：配置/ 和 05-交接/ 移出点名名单（纯摩擦；
+         * 配置里的密钥另有凭据区闸拦着，交接文档不是安全边界） */
+        "skills/", ".termux/hooks", ".bashrc", ".bash_profile",
     };
     for (int i = 0; i < (int)(sizeof(表) / sizeof(表[0])); i++)
         if (strstr(p, 表[i])) return 1;
@@ -661,7 +663,8 @@ static int 额外危险命令(const char *cmd) {
 static int 口令点到了(const char *cmd, const char *口) {
     if (!cmd || !口 || !*口) return 0;
     static const char *前缀[] = {
-        "skills/", "配置/", ".termux/hooks", ".bashrc", ".bash_profile", "05-交接/", NULL
+        /* 9.1.31：与 需用户点名() 同步收窄 */
+        "skills/", ".termux/hooks", ".bashrc", ".bash_profile", NULL
     };
     for (int i = 0; 前缀[i]; i++) {
         const char *p = cmd;
@@ -686,7 +689,8 @@ static int 口令点到了(const char *cmd, const char *口) {
 static int Python写点名(const char *code) {
     if (!code || !*code) return 0;
     static const char *目录[] = {
-        "skills/", "配置/", ".termux/hooks", ".bashrc", ".bash_profile", "05-交接/", NULL
+        /* 9.1.31：与 需用户点名() 同步收窄 */
+        "skills/", ".termux/hooks", ".bashrc", ".bash_profile", NULL
     };
     static const char *写标[] = {
         "'w'", "\"w\"", "'a'", "\"a\"", "write", "shutil",

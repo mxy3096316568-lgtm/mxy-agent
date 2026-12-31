@@ -209,7 +209,9 @@ int main(int argc, char **argv) {
     Config cfg; config_init(&cfg);
     assert(getcwd(cfg.workspace, sizeof(cfg.workspace)));
     assert(compress_input_budget(&cfg) == 122880);
-    assert((int)(cfg.archive_at * compress_input_budget(&cfg)) == 98304);
+    /* 9.1.31（F4）：9.1.30 把 ARCHIVE_AT 默认从 0.80 改到 0.98，
+     * 122880 * 0.98 = 120422，旧的 98304 是 0.80 时代的数字。 */
+    assert((int)(cfg.archive_at * compress_input_budget(&cfg)) == 120422);
     cfg.context_k = 8;
     assert(compress_input_budget(&cfg) == 7168);
     cfg.context_budget = 2000;

@@ -86,9 +86,12 @@ with tempfile.TemporaryDirectory(prefix='mxy-review-') as directory:
     old_installed = prefix / 'bin/mxy'
     old_local.write_bytes(b'local old binary')
     old_installed.write_bytes(b'installed old binary')
-    fake_cc = stub_bin / 'tcc'
-    fake_cc.write_text('#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done\nprintf partial > "$2"\nprintf "mock compile failure\\n" >&2\nexit 7\n')
-    fake_cc.chmod(0o700)
+    # 9.1.31（F9）：build.sh 改成 clang 优先（tcc 加固不全只作兜底），
+    # 所以替身要把 clang 和 tcc 两个名字都占住，否则会真去调本机 clang。
+    for cc_name in ('clang', 'tcc'):
+        fake_cc = stub_bin / cc_name
+        fake_cc.write_text('#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done\nprintf partial > "$2"\nprintf "mock compile failure\\n" >&2\nexit 7\n')
+        fake_cc.chmod(0o700)
     proc = subprocess.run(['bash', 'build.sh'], cwd=build_root, env=dict(env, PREFIX=str(prefix)), capture_output=True)
     assert proc.returncode != 0
     assert b'mock compile failure' in proc.stdout
