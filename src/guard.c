@@ -541,7 +541,10 @@ static int 段命中(const char *s, size_t n) {
     int 结果 = 0;
     for (int i = 0; 凭据段名[i]; i++) {
         if (通配) {
-            if (fnmatch(段, 凭据段名[i], 0) == 0) { 结果 = 1; break; }
+            /* 9.1.34：加 FNM_PERIOD —— shell 里 * 不匹配以点开头的名字，
+             * 于是家目录下的通配、以及代码里被切成词的碎片，都不该连坐到
+             * 凭据段名上。显式写了点的（带点前缀 + 通配）照样命中。 */
+            if (fnmatch(段, 凭据段名[i], FNM_PERIOD) == 0) { 结果 = 1; break; }
         } else if (!strcasecmp(段, 凭据段名[i])) {
             结果 = 2; break;
         }

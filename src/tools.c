@@ -1018,6 +1018,114 @@ static int literal_inspection(const char *cmd) {
     return ok;
 }
 
+/* ============================================================
+ * 9.1.34：只读子命令白名单
+ *
+ * 起因：`git log` / `gh api` / `oss.sh size` / `find -name` 这类「外壳 + 只读子命令」，
+ * 段首词不在 是只读词 表里，整条被判成非只读；串里又常带保护标记（比如 -name 里的
+ * 安装包名），于是被 KERNEL_LOCK 拦。这里只对「整条命令只有一段、没有管道/重定向/
+ * 命令替换」的死形式放行，而且只放宽内核锁这一道闸（凭据区、危险清单、点名写入不动）。
+ * ============================================================ */
+static int 词还是那几个(const char *w, const char *const *表) {
+    for (int i = 0; 表[i]; i++) if (!strcmp(w, 表[i])) return 1;
+    return 0;
+}
+
+/* 取 basename（脚本名可能带路径） */
+static const char *尾名(const char *w) {
+    const char *b = w;
+    for (const char *p = w; *p; p++) if (*p == '/') b = p + 1;
+    return b;
+}
+
+static int 只读子命令(const char *cmd) {
+    if (!cmd || !*cmd) return 0;
+    /* 有分隔符 / 重定向 / 展开就退回老判法，一律不放行 */
+    if (strpbrk(cmd, ";|&><`$\n")) return 0;
+
+    static const char *GIT只读[] = { "log", "status", "diff", "show", "rev-parse",
+        "ls-files", "blame", "shortlog", "cat-file", NULL };
+    static const char *OSS只读[] = { "ls", "size", "sign", NULL };
+    static const char *GH看[] = { "view", "list", NULL };
+    static const char *GH写标记[] = { "-X", "-f", "-F", "-d", "--method", "--input",
+        "--field", "--raw-field", NULL };
+    static const char *外壳[] = { "bash", "sh", "zsh", "dash", "ash", NULL };
+
+    char 段[MAX_PATH_LEN];
+    if (strlen(cmd) >= sizeof(段)) return 0;
+    snprintf(段, sizeof(段), "%s", cmd);
+
+    char *w[32];
+    int 数 = 0;
+    for (char *p = 段; *p && 数 < 32; ) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        w[数++] = p;
+        while (*p && *p != ' ' && *p != '\t') p++;
+        if (*p) *p++ = '\0';
+    }
+    if (数 < 2) return 0;
+
+    int i = 0;
+    /* bash 脚本.sh 子命令 … —— 剥掉外壳，看脚本名 */
+    if (词还是那几个(尾名(w[0]), 外壳)) i = 1;
+    if (数 < i + 2) return 0;
+
+    const char *脚本 = 尾名(w[i]);
+    const char *子 = w[i + 1];
+    int 余 = 数 - (i + 2);
+
+    if (!strcmp(脚本, "git")) {
+        /* git 的全局选项要跳过去再看子命令：`git -C <目录> log`、`git -c a=b diff`、
+         * `git --no-pager show`。只认这几种「选项在最前面」的死形式。 */
+        int k = i + 1;
+        while (k < 数) {
+            const char *a = w[k];
+            if (a[0] != '-') break;
+            if (!strcmp(a, "-C") || !strcmp(a, "-c") || !strcmp(a, "--git-dir") ||
+                !strcmp(a, "--work-tree") || !strcmp(a, "-D")) {
+                k += 2;   /* 选项自带一个参数 */
+            } else if (!strcmp(a, "--no-pager") || !strcmp(a, "-p") ||
+                       !strcmp(a, "--no-optional-locks") || !strcmp(a, "--literal-pathspecs")) {
+                k += 1;
+            } else {
+                return 0;   /* 不认识的选项，不放行 */
+            }
+        }
+        return k < 数 && 词还是那几个(w[k], GIT只读);
+    }
+    if (!strcmp(脚本, "oss.sh")) return 词还是那几个(子, OSS只读);
+
+    if (!strcmp(脚本, "gh")) {
+        if (!strcmp(子, "api")) {
+            /* 带写参数的 api 不算只读 */
+            for (int k = i + 2; k < 数; k++)
+                if (词还是那几个(w[k], GH写标记)) return 0;
+            return 1;
+        }
+        if (!strcmp(子, "release") || !strcmp(子, "pr") ||
+            !strcmp(子, "repo") || !strcmp(子, "run")) {
+            return 余 >= 1 && 词还是那几个(w[i + 2], GH看);
+        }
+        return 0;
+    }
+
+    if (!strcmp(脚本, "find")) {
+        /* find 的路径放第一个，后面只允许 -name/-iname/-maxdepth/-type/-print 组合；
+         * 出现能执行或能写盘的开关就不算只读 */
+        for (int k = i + 1; k < 数; k++) {
+            const char *a = w[k];
+            if (a[0] != '-') continue;
+            if (!strcmp(a, "-name") || !strcmp(a, "-iname") || !strcmp(a, "-maxdepth") ||
+                !strcmp(a, "-mindepth") || !strcmp(a, "-type") || !strcmp(a, "-print") ||
+                !strcmp(a, "-a") || !strcmp(a, "-o")) continue;
+            return 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+
 int command_is_readonly(const char *cmd) {
     if (!cmd || !*cmd) return 0;
     /*
@@ -1158,6 +1266,9 @@ static int 读法绕闸(const char *cmd) {
 static int kernel_lock_hit_原样(const char *cmd) {
     if (!cmd || !*cmd) return 0;
     if (kernel_unlock_env()) return 0;
+    /* 9.1.34：只读子命令（git log / gh api / oss.sh size / find -name）先放行，
+     * 免得被下面的 读法绕闸 / 含保护标记 连坐。只放宽内核锁这一道。 */
+    if (只读子命令(cmd)) return 0;
 
     char *bare = 去引号副本(cmd);
     /* Inspection of protected paths is limited to literal read-only forms,

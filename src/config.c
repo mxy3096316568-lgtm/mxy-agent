@@ -636,6 +636,122 @@ static int rm_递归强制(const char *s) {
     return 命中;
 }
 
+/* 9.1.34：把「基准 + 操作数」拼成绝对路径并折叠 . / .. / 多斜杠（不碰文件系统）。
+ * 操作数里带 ~ / $ / 反引号 / 通配符的一律认不出来 → 返回 0，不给豁免。 */
+static int 折成绝对(const char *基准, const char *操作数, char *out, size_t n) {
+    if (!基准 || !*基准 || !操作数 || !*操作数) return 0;
+    if (操作数[0] == '~' || strpbrk(操作数, "$`*?[")) return 0;
+    char 拼[MAX_PATH_LEN * 2];
+    int w = snprintf(拼, sizeof(拼), "%s/%s", 操作数[0] == '/' ? "" : 基准, 操作数);
+    if (w <= 0 || (size_t)w >= sizeof(拼)) return 0;
+    const char *段[128];
+    size_t 段长[128];
+    int 数 = 0;
+    const char *p = 拼;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *t = p;
+        while (*p && *p != '/') p++;
+        size_t len = (size_t)(p - t);
+        if (len == 1 && t[0] == '.') continue;
+        if (len == 2 && t[0] == '.' && t[1] == '.') { if (数 > 0) 数--; continue; }
+        if (数 >= 128) return 0;
+        段[数] = t; 段长[数] = len; 数++;
+    }
+    size_t o = 0;
+    if (数 == 0) { if (n < 2) return 0; out[o++] = '/'; }
+    for (int i = 0; i < 数; i++) {
+        if (o + 1 + 段长[i] >= n) return 0;
+        out[o++] = '/';
+        memcpy(out + o, 段[i], 段长[i]);
+        o += 段长[i];
+    }
+    out[o] = 0;
+    return 1;
+}
+
+/* 9.1.34：`cd 03-临时 && rm -rf pkg` 这种只清临时区的写法，危险清单不该连坐。
+ * 做法：按 ; 换行 | & 切段，跟着 cd 更新基准，把「带 -r/-R 且带 -f、操作数全都落在
+ * <工作区>/03-临时/ 下面」的 rm 段换成 true。有一处认不出来就整体不豁免（返回 NULL）。
+ * 返回改写后的串；没有可豁免的段也返回 NULL。 */
+static char *剥掉临时区rm(const Config *c, const char *q) {
+    if (!c || !c->workspace[0] || !q || !*q) return NULL;
+    /* 命令里带关锁字样（想在命令文本里蒙混过关）一律不给豁免。 */
+    if (strstr(q, "MXY_KERNEL") || strstr(q, "KERNEL_LOCK")) return NULL;
+    char 临时[MAX_PATH_LEN];
+    if (!折成绝对(c->workspace, "03-临时", 临时, sizeof(临时))) return NULL;
+    size_t 前缀长 = strlen(临时);
+    char *copy = str_dup(q);
+    if (!copy) return NULL;
+    StrBuf out;
+    sb_init(&out);
+    char 基准[MAX_PATH_LEN];
+    snprintf(基准, sizeof(基准), "%s", c->workspace);
+    int 有豁免 = 0, 失败 = 0;
+    char *cur = copy;
+    while (cur && *cur) {
+        char *end = cur;
+        while (*end && *end != ';' && *end != '\n' && *end != '|' && *end != '&') end++;
+        char 隔 = *end;
+        size_t 长 = (size_t)(end - cur);
+        char 段[MAX_PATH_LEN * 2];
+        if (长 >= sizeof(段)) { 失败 = 1; break; }
+        memcpy(段, cur, 长);
+        段[长] = 0;
+        /* 分词 */
+        char *w[64];
+        int 数 = 0;
+        for (char *p = 段; *p && 数 < 64; ) {
+            while (*p == ' ' || *p == '\t') p++;
+            if (!*p) break;
+            w[数++] = p;
+            while (*p && *p != ' ' && *p != '\t') p++;
+            if (*p) *p++ = 0;
+        }
+        if (数 > 0 && !strcmp(w[0], "cd") && 数 >= 2) {
+            char 新[MAX_PATH_LEN];
+            if (!折成绝对(基准, w[1], 新, sizeof(新))) 失败 = 1;
+            else snprintf(基准, sizeof(基准), "%s", 新);
+        } else if (数 > 0 && !strcmp(w[0], "rm")) {
+            int 有r = 0, 有f = 0, 操作数数 = 0, 全在临时 = 1;
+            for (int i = 1; i < 数; i++) {
+                if (w[i][0] == '-' && w[i][1]) {
+                    for (const char *k = w[i] + 1; *k; k++) {
+                        if (*k == 'r' || *k == 'R') 有r = 1;
+                        if (*k == 'f') 有f = 1;
+                    }
+                } else {
+                    操作数数++;
+                    char 绝[MAX_PATH_LEN];
+                    if (!折成绝对(基准, w[i], 绝, sizeof(绝))) { 全在临时 = 0; continue; }
+                    if (strncmp(绝, 临时, 前缀长) != 0 || 绝[前缀长] != '/') 全在临时 = 0;
+                }
+            }
+            if (有r && 有f && 操作数数 > 0 && 全在临时) {
+                sb_append(&out, "true");
+                有豁免 = 1;
+            } else {
+                if (有r && 有f) 失败 = 1;
+                sb_append_len(&out, cur, 长);
+            }
+        } else {
+            /* 9.1.34：豁免只认「cd / rm / mkdir」这个圈子里的事。
+             * 夹带别的命令（curl、sh、python…）就整体不豁免 ——
+             * 否则 `cd 03-临时 && rm -rf x && curl … | sh` 会被一起放行。 */
+            if (数 > 0 && (strcmp(w[0], "mkdir") && strcmp(w[0], "true") && strcmp(w[0], ":")))
+                失败 = 1;
+            sb_append_len(&out, cur, 长);
+        }
+        if (失败) break;
+        if (隔) { sb_append_char(&out, 隔); cur = end + 1; }
+        else break;
+    }
+    free(copy);
+    if (失败 || !有豁免) { sb_free(&out); return NULL; }
+    return sb_take(&out);
+}
+
 int config_is_dangerous(const Config *c, const char *command) {
     if (!command) return 0;
     /*
@@ -660,6 +776,27 @@ int config_is_dangerous(const Config *c, const char *command) {
     /* 9.1.29：按语义兜底 —— 首词 rm 且同时带 -r/-R 和 -f */
     if (!命中 && rm_递归强制(q)) 命中 = 1;
     if (!命中 && 不确定) 命中 = 1;
+    /* 9.1.34：只清 <工作区>/03-临时/ 的 rm 不给豁免之外，其余照旧命中。
+     * 豁免就是「把那些 rm 段换成 true 之后，字面表和 rm 语义都不再命中」。 */
+    if (命中) {
+        char *改 = 剥掉临时区rm(c, q);
+        if (改) {
+            int 再 = 0;
+            if (c->dangerous) {
+                for (int i = 0; i < c->dangerous_count; i++)
+                    if (strcasestr(改, c->dangerous[i])) { 再 = 1; break; }
+            } else {
+                for (int i = 0; i < DANGER_FALLBACK_COUNT; i++)
+                    if (strcasestr(改, 兜底危险命令[i])) { 再 = 1; break; }
+            }
+            if (!再 && rm_递归强制(改)) 再 = 1;
+            if (!再 && strstr(改, "$(")) 再 = 1;
+            if (!再 && strchr(改, '`')) 再 = 1;
+            if (!再 && 不确定) 再 = 1;
+            if (!再) 命中 = 0;
+            free(改);
+        }
+    }
     free(展);
     return 命中;
 }
