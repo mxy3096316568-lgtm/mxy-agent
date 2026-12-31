@@ -1,4 +1,4 @@
 #ifndef MXY_VERSION_H
 #define MXY_VERSION_H
-#define MXY_VERSION "9.1.29"
+#define MXY_VERSION "9.1.32"
 #endif

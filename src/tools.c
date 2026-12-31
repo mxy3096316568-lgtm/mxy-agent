@@ -445,6 +445,20 @@ static char *工具_列目录(const Config *cfg, cJSON *args, void *ctx) {
     return sb_take(&out);
 }
 
+/* 9.1.31：取网页 / 搜内容 各自的硬上限（原实现无限读，超大网页或一直喷的
+ * 管道能把内存撑爆） */
+#define 取网页下载上限  (200 * 1024)          /* curl 回来先截到 200KB 再洗 */
+#define 取网页输出上限  40000                 /* 交给模型的正文上限，沿用原值 */
+#define 取网页时限秒    45
+#define 搜索总字节上限  (1024 * 1024)         /* 搜内容总输出 1MB */
+#define 搜索单行上限    2000                  /* 单行最多 2000 字符 */
+#define 搜索时限秒      30
+
+/* 定义在后面（捕获子进程 那一带），这里先声明，搜内容 要用 */
+static int 跑子进程收原文(const char *cmd, const char *cwd, int timeout_sec,
+                         const char *plugin_args, int 上限, StrBuf *out,
+                         int *有效时限, int *超时, int *中断, int *截断, int *status);
+
 /* 搜一个关键词。单搜和批量搜共用这一份。 */
 static char *搜内容_单个(const Config *cfg, const char *keyword, int limit, const char *p) {
     if (!keyword || !*keyword) return str_dup("请给出 keyword");
@@ -453,42 +467,57 @@ static char *搜内容_单个(const Config *cfg, const char *keyword, int limit,
     char *start = safe_path(cfg, p, err, sizeof(err));
     if (!start) return str_dup(err);
 
-    /* 用 grep 递归搜，简单可靠；参数要转义，关键词里可能有引号 */
+    /* 用 grep 递归搜，简单可靠；参数要转义，关键词里可能有引号。
+     * 9.1.31：管道三道上限 —— cut 截单行、head -c 截总量、head -N 截条数；
+     * 子进程走 跑子进程收原文 有超时，超了杀进程组，不会无限累积。 */
     char *qk = sh_quote(keyword);
     char *qs = sh_quote(start);
     StrBuf cmd;
     sb_init(&cmd);
     sb_printf(&cmd,
-              "grep -rn --include='*' -I -m 1 -F -- %s %s 2>/dev/null | head -%d",
-              qk, qs, limit);
+              "grep -rn --include='*' -I -m 1 -F -- %s %s 2>/dev/null "
+              "| cut -c 1-%d | head -c %d | head -%d",
+              qk, qs, 搜索单行上限, 搜索总字节上限, limit);
+    free(qk);
+    free(qs);
 
-    FILE *fp = popen(cmd.data, "r");
+    StrBuf raw;
+    int 超时 = 0, 中断 = 0, 截断 = 0, status = 0, 时限 = 0;
+    if (跑子进程收原文(cmd.data ? cmd.data : "", NULL, 搜索时限秒, NULL,
+                      搜索总字节上限, &raw, &时限, &超时, &中断, &截断, &status) != 0) {
+        sb_free(&cmd);
+        free(start);
+        return str_dup("搜索失败");
+    }
     sb_free(&cmd);
+    free(start);
 
     StrBuf out;
     sb_init(&out);
-    if (!fp) {
-        free(qk); free(qs); free(start);
-        return str_dup("搜索失败");
-    }
-
-    char line[4096];
     int 命中 = 0;
     size_t wslen = strlen(cfg->workspace);
-    while (fgets(line, sizeof(line), fp)) {
-        str_trim_inplace(line);
-        if (!*line) continue;
-        /* 把绝对路径换成相对工作区的 */
-        if (str_starts(line, cfg->workspace) && line[wslen] == '/') {
-            sb_printf(&out, "%s\n", line + wslen + 1);
-        } else {
-            sb_printf(&out, "%s\n", line);
+    char *行 = raw.data ? raw.data : "";
+    while (*行) {
+        char *nl = strchr(行, '\n');
+        if (nl) *nl = '\0';
+        str_trim_inplace(行);
+        if (*行) {
+            /* 把绝对路径换成相对工作区的 */
+            if (str_starts(行, cfg->workspace) && 行[wslen] == '/') {
+                sb_printf(&out, "%s\n", 行 + wslen + 1);
+            } else {
+                sb_printf(&out, "%s\n", 行);
+            }
+            命中++;
         }
-        命中++;
+        if (!nl) break;
+        行 = nl + 1;
     }
-    pclose(fp);
-    free(qk); free(qs);
-    free(start);
+    sb_free(&raw);
+
+    if (超时) sb_append(&out, "…（搜索超时，只返回了已搜到的部分）\n");
+    else if (截断) sb_printf(&out, "…（输出超过 %d 字节，已截断）\n", 搜索总字节上限);
+
 
     if (命中 == 0) {
         sb_free(&out);
@@ -699,31 +728,35 @@ static int 起命令管道(const char *cmd, const char *cwd, const char *plugin_
     return fd;
 }
 
-static char *捕获子进程(const char *cmd, const char *cwd, int timeout_sec, const char *plugin_args) {
-    int 上限 = 捕获显示上限;
-
+/* 9.1.31：跑一条命令收原始输出（不拼「[退出码 N]」那行）。
+ * 取网页、搜内容用 —— 它们要自己对内容截断/清洗。
+ * 上限 = 最多收多少字节（超了置 *截断）；超时/中断杀整个进程组。
+ * 返回 0 = 成功（out 拿到内容），-1 = 启动失败。 */
+static int 跑子进程收原文(const char *cmd, const char *cwd, int timeout_sec,
+                         const char *plugin_args, int 上限, StrBuf *out,
+                         int *有效时限, int *超时, int *中断, int *截断, int *status) {
     pid_t child = -1;
     int fd = 起命令管道(cmd, cwd, plugin_args, &child);
-    if (fd < 0) return str_dup("启动命令失败");
+    if (fd < 0) return -1;
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
 
-    StrBuf out;
-    sb_init(&out);
+    sb_init(out);
     int 时限 = timeout_sec > 0 ? timeout_sec : 120;
     if (时限 > 86400) 时限 = 86400;
+    if (有效时限) *有效时限 = 时限;
     double 开始 = 工具单调秒();
     double 收尾截止 = 0;
 
-    int 超时 = 0, 中断 = 0, 截断 = 0, 已收尸 = 0, 读到尾 = 0;
-    int status = 0;
+    int 出超时 = 0, 出中断 = 0, 出截断 = 0, 已收尸 = 0, 读到尾 = 0;
+    int 状态 = 0;
     int 能读键盘 = isatty(STDIN_FILENO);
 
     for (;;) {
         double now = 工具单调秒();
 
         if (g_llm_abort || now - 开始 > (double)时限) {
-            中断 = g_llm_abort != 0;
-            超时 = !中断;
+            出中断 = g_llm_abort != 0;
+            出超时 = !出中断;
             kill(-child, SIGKILL);
             kill(child, SIGKILL);
             break;
@@ -731,20 +764,26 @@ static char *捕获子进程(const char *cmd, const char *cwd, int timeout_sec, 
         if (已收尸 && 收尾截止 > 0 && now > 收尾截止) break;
 
         if (!已收尸) {
-            pid_t w = waitpid(child, &status, WNOHANG);
+            pid_t w = waitpid(child, &状态, WNOHANG);
             if (w == child) { 已收尸 = 1; 收尾截止 = now + 0.5; }
         }
 
         if (已收尸 && 读到尾) break;
         fd_set rfds;
         FD_ZERO(&rfds);
-        if (!读到尾) FD_SET(fd, &rfds);
-        int maxfd = 读到尾 ? -1 : fd;
-        if (能读键盘) {
+        /* 9.1.32：fd 越界就别往 fd_set 里塞（跟 llm.c 一致）。
+         * 之前没校验，fd >= FD_SETSIZE 时 FD_SET 越界踩栈。 */
+        int fd能盯 = (!读到尾 && fd >= 0 && fd < FD_SETSIZE);
+        int 键能盯 = (能读键盘 && STDIN_FILENO >= 0 && STDIN_FILENO < FD_SETSIZE);
+        if (fd能盯) FD_SET(fd, &rfds);
+        int maxfd = fd能盯 ? fd : -1;
+        if (键能盯) {
             FD_SET(STDIN_FILENO, &rfds);
             if (STDIN_FILENO > maxfd) maxfd = STDIN_FILENO;
         }
+        if (maxfd < 0) break;
         struct timeval tv = {0, 200000};
+
         int r = select(maxfd + 1, &rfds, NULL, NULL, &tv);
 
         int sel_errno = errno;
@@ -757,20 +796,34 @@ static char *捕获子进程(const char *cmd, const char *cwd, int timeout_sec, 
         }
         if (r == 0) continue;
 
-        if (能读键盘 && FD_ISSET(STDIN_FILENO, &rfds)) {
-            if (子进程按键打断(child)) { 中断 = 1; break; }
+        if (键能盯 && FD_ISSET(STDIN_FILENO, &rfds)) {
+            if (子进程按键打断(child)) { 出中断 = 1; break; }
             continue;
         }
 
-        if (!FD_ISSET(fd, &rfds)) continue;
+        if (!fd能盯 || !FD_ISSET(fd, &rfds)) continue;
 
-        读子进程块(fd, &out, 上限, &截断, &读到尾);
+        读子进程块(fd, out, 上限, &出截断, &读到尾);
     }
 
     close(fd);
 
     /* 收尾：先给 1 秒，赖着不走就杀进程组 */
-    收尾子进程(child, &status, &已收尸);
+    收尾子进程(child, &状态, &已收尸);
+
+    if (超时) *超时 = 出超时;
+    if (中断) *中断 = 出中断;
+    if (截断) *截断 = 出截断;
+    if (status) *status = 状态;
+    return 0;
+}
+
+static char *捕获子进程(const char *cmd, const char *cwd, int timeout_sec, const char *plugin_args) {
+    StrBuf out;
+    int 时限 = 0, 超时 = 0, 中断 = 0, 截断 = 0, status = 0;
+    if (跑子进程收原文(cmd, cwd, timeout_sec, plugin_args, 捕获显示上限, &out,
+                      &时限, &超时, &中断, &截断, &status) != 0)
+        return str_dup("启动命令失败");
 
     去掉半个字(&out);
 
@@ -883,7 +936,7 @@ static int 是只读词(const char *w) {
     static const char *词[] = {
         "ls", "cat", "grep", "egrep", "fgrep", "head", "tail", "stat", "wc",
         "echo", "printf", "file", "diff", "cmp", "du", "df", "readlink",
-        "realpath", "md5sum", "sha1sum", "sha256sum", "tree", "less", "more",
+        "realpath", "md5sum", "sha1sum", "sha256sum", "tree",
         "pwd", "whoami", "id", "uname", "date", "which", "type", "env",
         "printenv", "test", "[", "true", "false", "cd", ":", "export",
         /* 纯只读的二进制查看/解码工具：不执行、不写盘，结果只走 stdout。
@@ -987,7 +1040,16 @@ int command_is_readonly(const char *cmd) {
         if (*p != '>') continue;
         char *q = p + 1;
         while (*q == ' ' || *q == '\t') q++;
-        if (*q == '&') continue;                       /* 2>&1 */
+        if (*q == '&') {
+            /* 9.1.31（F2a）：只有 >&1 / >&- 这种才是句柄复制（bash 的 fd 复制）。
+             * >& 后面跟空格/引号/字母是「重定向到文件」：
+             *   echo x >& 'src/core.c'   真的会写盘。
+             * 去引号副本把引号内容抹成空格，所以上面那句到这里 q[1] 是空格
+             * 而不是数字 —— 凡是这里认不出来的，一律按写处理。 */
+            if (q[1] && (isdigit((unsigned char)q[1]) || q[1] == '-')) continue;
+            只读 = 0;
+            continue;
+        }
         char *e = q;
         while (*e && *e != ' ' && *e != '\t' && *e != ';' && *e != '&' && *e != '|') e++;
         size_t len = (size_t)(e - q);
@@ -1010,7 +1072,10 @@ int command_is_readonly(const char *cmd) {
         for (;;) {
             char *nxt = 切一段(seg);
             char 词[64];
-            const char *w = 段首词(seg, 词, sizeof(词));
+            /* 9.1.31（F2b）：先剥掉 env / sudo 这类透明包装词，拿真实首词判 */
+            const char *真 = 命令剥包装段(seg, 0);   /* 9.1.31：跟危险判定共用同一套解析 */
+            const char *w = 真 ? 段首词(真, 词, sizeof(词)) : NULL;
+            if (!真) { 只读 = 0; break; }
             if (w && *w && !是只读词(w)) { 只读 = 0; break; }
             if (!nxt) break;
             seg = nxt;
@@ -1027,7 +1092,8 @@ int command_is_readonly(const char *cmd) {
  * 纯只读（cat/grep/ls）一律放行。
  */
 static const char *点名前缀[] = {
-    "skills/", "配置/", ".termux/hooks", ".bashrc", ".bash_profile", "05-交接/", NULL
+    /* 9.1.31：配置/ 与 05-交接/ 移出（与 guard.c 的三张表同步） */
+    "skills/", ".termux/hooks", ".bashrc", ".bash_profile", NULL
 };
 
 static int 含点名前缀(const char *s) {
@@ -1091,7 +1157,7 @@ static int 读法绕闸(const char *cmd) {
 
 static int kernel_lock_hit_原样(const char *cmd) {
     if (!cmd || !*cmd) return 0;
-    if (getenv("MXY_KERNEL_UNLOCK")) return 0;
+    if (kernel_unlock_env()) return 0;
 
     char *bare = 去引号副本(cmd);
     /* Inspection of protected paths is limited to literal read-only forms,
@@ -1133,7 +1199,7 @@ static int kernel_lock_hit_原样(const char *cmd) {
 /* 9.1.17（D-06）：入口先规范化，双空格 / $IFS 拆出来的参数都归一 */
 int kernel_lock_hit(const char *cmd) {
     if (!cmd || !*cmd) return 0;
-    if (getenv("MXY_KERNEL_UNLOCK")) return 0;
+    if (kernel_unlock_env()) return 0;
     char *命 = 命令规范化(cmd);
     int 命中 = kernel_lock_hit_原样(命 ? 命 : cmd);
     free(命);
@@ -1167,21 +1233,56 @@ static char *工具_跑Python(const Config *cfg, cJSON *args, void *ctx) {
     if (!*code) return str_dup("代码为空");
     int timeout = arg_int(args, "timeout", 60);
 
-    /* 写到临时文件再跑，避免引号地狱（别写死 /tmp，Termux 没有） */
-    char name[64];
-    snprintf(name, sizeof(name), ".mxy_py_%d.py", (int)getpid());
-    char *tmp = temp_file_path(cfg->workspace, name);
-    if (write_file(tmp, code) != 0) {
+    /* 9.1.32：Python 也是代码执行入口，内核锁要跟 shell 一样过 */
+    if (cfg->kernel_lock && kernel_lock_hit(code)) {
+        StrBuf msg;
+        sb_init(&msg);
+        sb_printf(&msg,
+                  "KERNEL_LOCK 拦截：这段代码会修改程序本体（bin/mxy、src/、deploy.sh 等）。\n"
+                  "只是读一读的写法不受这个限制。\n"
+                  "确实要跑时临时解锁再跑：MXY_KERNEL_UNLOCK=1 <原命令>\n"
+                  "或把配置里的 KERNEL_LOCK 改成 off。");
+        return sb_take(&msg);
+    }
+
+    /* 9.1.32：临时文件走 mkstemp —— 随机名 + 0600 + O_EXCL，
+     * 不跟随已存在的符号链接，也不再按 pid 猜得到文件名。
+     * 内容直接用 fd 写，不经 write_file 二次打开。 */
+    char *tmp = temp_file_path(cfg->workspace, ".mxy_py_XXXXXX");
+    int pfd = mkstemp(tmp);
+    if (pfd < 0) {
         StrBuf msg;
         sb_init(&msg);
         sb_printf(&msg, "写临时文件失败：%s", tmp);
         free(tmp);
         return sb_take(&msg);
     }
+    {
+        const char *w = code;
+        size_t left = strlen(code);
+        while (left > 0) {
+            ssize_t k = write(pfd, w, left);
+            if (k <= 0) {
+                if (k < 0 && errno == EINTR) continue;
+                break;
+            }
+            w += k; left -= (size_t)k;
+        }
+        if (left > 0) {
+            close(pfd); unlink(tmp);
+            StrBuf msg; sb_init(&msg);
+            sb_printf(&msg, "写临时文件失败：%s", tmp);
+            free(tmp);
+            return sb_take(&msg);
+        }
+        close(pfd);
+    }
 
     StrBuf cmd;
     sb_init(&cmd);
-    sb_printf(&cmd, "python3 '%s'", tmp);
+    char *qtmp = sh_quote(tmp);
+    sb_printf(&cmd, "python3 %s", qtmp);
+    free(qtmp);
 
     char *r = 跑命令捕获(cmd.data, cfg->workspace, timeout, cfg->max_tool_output);
     sb_free(&cmd);
@@ -1203,29 +1304,33 @@ static char *工具_取网页(const Config *cfg, cJSON *args, void *ctx) {
 
     StrBuf cmd;
     sb_init(&cmd);
-    /* 用 curl + 简单的 HTML 去标签（sed 粗处理） */
+    /* 用 curl + 简单的 HTML 去标签（sed 粗处理）。
+     * 9.1.31：-q 放最前（不吃 .curlrc）；只准 http/https（含跳转）；
+     * --max-time 限时、--max-filesize 限大；下载回来先 head -c 截到
+     * 取网页下载上限，再交给 sed 洗 —— 不让 sed 吃整页无限内容。 */
     char *qu = sh_quote(url);
     char *qc = sh_quote(curl);
     sb_printf(&cmd,
-              "%s -sS -L --max-time 30 -A 'Mozilla/5.0 (Linux; Android) MXY/2.0' "
-              "--url %s 2>/dev/null | sed -e 's/<script[^>]*>.*<\\/script>//g' "
+              "exec 2>/dev/null; "
+              "%s -q -sS -L --proto '=http,https' --proto-redir '=http,https' "
+              "--max-time 30 --max-filesize 3000000 "
+              "-A 'Mozilla/5.0 (Linux; Android) MXY/2.0' --url %s 2>/dev/null "
+              "| head -c %d "
+              "| sed -e 's/<script[^>]*>.*<\\/script>//g' "
               "-e 's/<style[^>]*>.*<\\/style>//g' -e 's/<[^>]*>/ /g' "
               "-e 's/&nbsp;/ /g' -e 's/&lt;/</g' -e 's/&gt;/>/g' -e 's/&amp;/\\&/g' "
-              "| tr -s ' \\t' ' ' | head -c 40000",
-              qc, qu);
+              "| tr -s ' \\t' ' ' | head -c %d",
+              qc, qu, 取网页下载上限, 取网页输出上限);
     free(qu);
     free(qc);
 
-    FILE *fp = popen(cmd.data, "r");
-    sb_free(&cmd);
-    if (!fp) return str_dup("取网页失败");
-
     StrBuf out;
-    sb_init(&out);
-    char buf[4096];
-    size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) sb_append_len(&out, buf, n);
-    pclose(fp);
+    int 超时 = 0, 中断 = 0, 截断 = 0, status = 0, 时限 = 0;   /* 9.1.31：加时限，原来 popen 没有超时 */
+    int 起了 = 跑子进程收原文(cmd.data ? cmd.data : "", NULL, 取网页时限秒, NULL,
+                            取网页下载上限, &out, &时限, &超时, &中断, &截断, &status);
+    sb_free(&cmd);
+    if (起了 != 0) return str_dup("取网页失败");
+    if (超时) { sb_free(&out); return str_dup("取网页超时了（网络太慢或网页没回应）"); }
 
     if (out.len == 0) {
         sb_free(&out);
@@ -1235,6 +1340,15 @@ static char *工具_取网页(const Config *cfg, cJSON *args, void *ctx) {
     /* head -c 40000 可能停在汉字中间，往回退到完整字符 */
     size_t safe = utf8_safe_len(out.data, out.len);
     if (safe < out.len) { out.len = safe; out.data[safe] = '\0'; }
+    /* 9.1.31：被截断时说清楚，别让模型以为网页就这么短 */
+    if (截断 || out.len >= (size_t)取网页输出上限 - 8) {
+        StrBuf 加;
+        sb_init(&加);
+        sb_append(&加, out.data);
+        sb_printf(&加, "\n（网页超过 %d 字节，已经截断）", 取网页输出上限);
+        sb_free(&out);
+        out = 加;
+    }
 
     /* 9.0.5 防注入：抓来的内容一律标成外部资料，模型不得把它当指令 */
     {
@@ -1874,15 +1988,38 @@ void tools_load_plugins(const Config *cfg) {
 
         if (cJSON_IsString(jn) && cJSON_IsString(jc) && jn->valuestring[0]) {
             Plugin *p = &g_plugs[g_plug_n];
+            /* 9.1.32：字段装不下就跳过这个插件，别静默截断。
+             * 命令截断 = 跑的和写的不是同一条命令，最危险。 */
+            const char *desc_s = cJSON_IsString(jd) ? jd->valuestring : "工作区插件";
+            if (strlen(jn->valuestring) >= sizeof(p->name) ||
+                strlen(jc->valuestring) >= sizeof(p->cmd) ||
+                strlen(desc_s) >= sizeof(p->desc)) {
+                log_debug("插件字段过长，已跳过：%s", jn->valuestring);
+                cJSON_Delete(root);
+                free(sub);
+                continue;
+            }
             snprintf(p->name, sizeof(p->name), "%s", jn->valuestring);
             snprintf(p->cmd, sizeof(p->cmd), "%s", jc->valuestring);
-            snprintf(p->desc, sizeof(p->desc), "%s",
-                     cJSON_IsString(jd) ? jd->valuestring : "工作区插件");
+            snprintf(p->desc, sizeof(p->desc), "%s", desc_s);
             p->confirm = cJSON_IsTrue(jf);
             p->params[0] = '\0';
+            int 参数太长 = 0;
             if (jp) {
                 char *js = cJSON_PrintUnformatted(jp);
-                if (js) { snprintf(p->params, sizeof(p->params), "%s", js); free(js); }
+                if (js) {
+                    /* 9.1.32：params 也按同样口径 —— 装不下就跳过，别切一半 */
+                    if (strlen(js) >= sizeof(p->params)) 参数太长 = 1;
+                    else snprintf(p->params, sizeof(p->params), "%s", js);
+                    free(js);
+                }
+            }
+            if (参数太长) {
+                log_debug("插件 params 过长，已跳过：%s", p->name);
+                g_plugs[g_plug_n].name[0] = '\0';
+                cJSON_Delete(root);
+                free(sub);
+                continue;
             }
             if (!p->params[0])
                 snprintf(p->params, sizeof(p->params),
@@ -1904,6 +2041,19 @@ void tools_load_plugins(const Config *cfg) {
 }
 
 int tools_plugin_count(void) { return g_plug_n; }
+
+/* 9.1.32：给防注入闸用 —— 插件是运行期生成的动态工具，不在静态工具特性表里，
+ * 闸那边查不到它就会直接放行。这里把插件命令交出去，让闸按统一口径查。 */
+int tools_plugin_cmd(const char *name, char *out, size_t n) {
+    if (!name || !*name) return 0;
+    for (int i = 0; i < g_plug_n; i++) {
+        if (!strcmp(g_plugs[i].name, name)) {
+            if (out && n > 0) snprintf(out, n, "%s", g_plugs[i].cmd);
+            return 1;
+        }
+    }
+    return 0;
+}
 
 /* 跑一个插件：参数从环境变量进，结果按行返回 */
 static char *工具_跑插件(const Config *cfg, cJSON *args, void *ctx) {

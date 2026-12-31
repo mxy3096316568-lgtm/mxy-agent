@@ -1782,6 +1782,39 @@ static void 更新日志行(TUI *t) {
     if (t->日志滚动 > t->日志行数) t->日志滚动 = t->日志行数;
 }
 
+/*
+ * 9.1.30：会话标题进终端前洗一遍 ESC/CSI/OSC 和 C0 控制符
+ * —— 跟 加折行 / 日志加 用的是同一套规则，避免别人写进标题的转义序列花屏。
+ */
+static char *洗标题(const char *s) {
+    StrBuf sb;
+    sb_init(&sb);
+    const char *p = s ? s : "";
+    while (*p) {
+        unsigned char c = (unsigned char)*p;
+        if (c == 0x1b) {
+            p++;
+            if (*p == '[') {
+                p++;
+                while (*p && !((unsigned char)*p >= 0x40 && (unsigned char)*p <= 0x7e)) p++;
+                if (*p) p++;
+            } else if (*p == ']') {
+                p++;
+                while (*p && *p != '\a' && !(*p == 0x1b && p[1] == '\\')) p++;
+                if (*p == '\a') p++;
+                else if (*p == 0x1b && p[1] == '\\') p += 2;
+            } else if (*p) {
+                p++;
+            }
+            continue;
+        }
+        if (c < 0x20 || c == 0x7f) { p++; continue; }
+        sb_append_char(&sb, (char)c);
+        p++;
+    }
+    return sb_take(&sb);
+}
+
 static void 画会话选择(TUI *t) {
     int 可见 = t->chat_h;
     int 用 = t->会话条数 + 2;
@@ -1801,7 +1834,10 @@ static void 画会话选择(TUI *t) {
             snprintf(行, sizeof(行), "  ─────────────────────────────────────────────");
         } else if (idx >= 0 && idx < t->会话条数) {
             const char *选中 = (idx == t->会话选中) ? "▶ " : "  ";
-            char *短题 = utf8_truncate_dup(t->会话题[idx], 40);
+            char *净题 = 洗标题(t->会话题[idx]);
+            if (!净题) 净题 = str_dup("");
+            char *短题 = utf8_truncate_dup(净题, 40);
+            free(净题);
             snprintf(行, sizeof(行), " %s%2d. [%s] %s", 选中, idx + 1,
                      t->会话时[idx][0] ? t->会话时[idx] + 11 : "??", 短题);
             free(短题);
@@ -2589,6 +2625,9 @@ int ui_confirm(const char *name, const char *detail, void *ud) {
         int r = wait_for_input(left > 200 ? 200 : (int)left);
         if (r < 0) { if (errno == EINTR) continue; break; }
         if (!r) continue;
+        /* 9.1.30：poll 说有事可能只是 inbox/唤醒管道有数据，这时 read(stdin) 会卡死 */
+        struct pollfd pf = {STDIN_FILENO, POLLIN, 0};
+        if (poll(&pf, 1, 0) <= 0 || !(pf.revents & POLLIN)) continue;
         unsigned char k;
         if (read(STDIN_FILENO, &k, 1) != 1) break;
         if (k == ' ' && t->确认详情[t->确认下一页]) {
@@ -3111,7 +3150,8 @@ static int 读一个字符(char *out, int maxlen) {
     do {
         n = read(STDIN_FILENO, &c, 1);
     } while (n < 0 && errno == EINTR && !ui_exit_signal);
-    if (n <= 0) return 0;
+    if (n == 0) return 0;      /* 明确 EOF 才退界面 */
+    if (n < 0) return -1;      /* 被打断/读失败：这轮没字，界面不退 */
 
     if (c == 0x1b) {
         /* 方向键/翻页键是 ESC 开头的一串，尽量一次读全，
@@ -3154,14 +3194,14 @@ static int 读一个字符(char *out, int maxlen) {
             out[m] = '\0';
             return m;
         }
-        if (wait_for_input(300) <= 0) {   /* 半截的丢掉，别留在缓冲里 */
-            拼字复位();
-            out[0] = '\0';
-            return 0;
-        }
+        /* 9.1.30：慢输入（蓝牙键盘、系统卡顿）超时先重试一次，
+         * 第二次还凑不齐才丢半截。返回 -1 = 这次没字，但界面不退出。 */
+        int 等 = wait_for_input(300);
+        if (等 == 0) 等 = wait_for_input(300);
+        if (等 <= 0) { 拼字复位(); out[0] = '\0'; return -1; }
         ssize_t r;
         do { r = read(STDIN_FILENO, &首, 1); } while (r < 0 && errno == EINTR && !ui_exit_signal);
-        if (r <= 0) { 拼字复位(); return 0; }
+        if (r <= 0) { 拼字复位(); return r == 0 ? 0 : -1; }
     }
 }
 
@@ -3792,7 +3832,8 @@ int ui_run(UI *ui) {
         }
 
         int n = 读一个字符(ch, sizeof(ch));
-        if (n <= 0) break;
+        if (n < 0) continue;      /* 超时丢半截 / 读被打断：不退出界面 */
+        if (n == 0) break;        /* 明确 EOF 才退 */
 
         if (处理按键(t, ch, n)) break;
     }

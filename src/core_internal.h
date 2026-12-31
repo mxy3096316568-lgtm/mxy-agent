@@ -7,6 +7,10 @@
 #ifndef MXY_CORE_INTERNAL_H
 #define MXY_CORE_INTERNAL_H
 
+/* 9.1.31（F1）：pid_t 在 钩子运行 里用到。Termux 的头文件互相传递包含
+ * 恰好掩盖了它，Ubuntu clang 直接报 unknown type name 'pid_t'。 */
+#include <sys/types.h>
+
 #include "session.h"
 #include "core.h"
 #include "compress.h"

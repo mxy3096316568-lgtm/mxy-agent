@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>      /* 9.1.30：折前备份要检查 system() 的退出码 */
 #include <unistd.h>
 
 /* ============================================================
@@ -226,6 +227,10 @@ static int 清理工具(cJSON *messages, int keep_tools, int max_chars, int 试�
         }
 
         char *新 = sb_take(&sb);
+
+        /* 9.1.30：头 + 省略标记 + 尾拼出来要是没变短，就别换掉原文 */
+        if (strlen(新) >= strlen(content)) { free(新); continue; }
+
         int 现在 = 估算字节(strlen(新));
 
         if (试算) {
@@ -659,14 +664,26 @@ static void 折前备份(Session *s) {
     snprintf(bak, sizeof(bak), "%s.bak-折", path);
     if (access(path, F_OK) != 0) return;
     if (access(bak, F_OK) == 0) return;
-    char *q1 = sh_quote(path), *q2 = sh_quote(bak);
+    /*
+     * 9.1.30：先 cp 到 .tmp，成功再 rename。
+     * 以前直接 cp 到 .bak-折 且不看返回值：半截备份留在那儿，
+     * 后面每次都因为「已经存在」被跳过，永远不更新。
+     */
+    char tmp[MAX_PATH_LEN * 2 + 24];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", bak);
+    char *q1 = sh_quote(path), *q2 = sh_quote(tmp);
     StrBuf cmd;
     sb_init(&cmd);
     sb_printf(&cmd, "cp -f %s %s 2>/dev/null", q1, q2);
-    if (cmd.data) system(cmd.data);
+    int ok = 0;
+    if (cmd.data) {
+        int rc = system(cmd.data);
+        ok = (rc != -1 && WIFEXITED(rc) && WEXITSTATUS(rc) == 0);
+    }
     sb_free(&cmd);
     free(q1);
     free(q2);
+    if (!ok || rename(tmp, bak) != 0) unlink(tmp);
 }
 
 int compress_fold_cursor(Session *s, int cut) {

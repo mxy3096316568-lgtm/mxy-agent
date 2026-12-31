@@ -254,8 +254,25 @@ def regress():
         p = invoke('cancel', probe, ws, fake)
         assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
         assert not list(base.glob('.mxy-request-*')) and not list(base.glob('.mxy-error-*'))
-        print(p.stdout.strip())
-        print('OK stream terminal states, 90 KB event, batch rejection, unattended policy, files, diagnostic CLI')
+        # 9.1.31（F3/F5）：三种参数顺序都要能拿到 prompt。
+        # 以前 `-p --json "问题"` 里那个 "问题" 谁都不收 —— 静默进交互界面。
+        ready = [packet({'content': 'ok'}), done, tail]
+        for args in (['-p', '--json', 'fixture prompt'], ['--json', '-p', 'fixture prompt']):
+            trace.write_text('')
+            payload.write_text(json.dumps({'chunks': ready, 'exit': 0}))
+            p = invoke('chat', cli, *args)
+            assert p.returncode == 0, (args, p.stdout[-400:], p.stderr)
+            assert json.loads(p.stdout.strip().splitlines()[-1]).get('reply') == 'ok', (args, p.stdout[-400:])
+            assert len(trace.read_text().splitlines()) == 1, args
+        newest = max(sessions.glob('*.json'), key=lambda f: f.stat().st_mtime)
+        trace.write_text('')
+        payload.write_text(json.dumps({'chunks': ready, 'exit': 0}))
+        p = invoke('chat', cli, '-p', '--resume', newest.stem, '--json', 'fixture prompt')
+        assert p.returncode == 0, (p.stdout[-400:], p.stderr)
+        assert json.loads(p.stdout.strip().splitlines()[-1]).get('reply') == 'ok', p.stdout[-400:]
+        assert len(trace.read_text().splitlines()) == 1
+        print(p.stdout.strip()[:200])
+        print('OK stream terminal states, 90 KB event, batch rejection, unattended policy, files, diagnostic CLI, arg order')
 
 
 if __name__ == '__main__':

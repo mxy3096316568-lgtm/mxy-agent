@@ -633,7 +633,9 @@ static int 密钥路径(const char *s) {
 static int 需用户点名(const char *p) {
     if (!p || !*p) return 0;
     static const char *表[] = {
-        "skills/", "配置/", ".termux/hooks", ".bashrc", ".bash_profile", "05-交接/",
+        /* 9.1.31：配置/ 和 05-交接/ 移出点名名单（纯摩擦；
+         * 配置里的密钥另有凭据区闸拦着，交接文档不是安全边界） */
+        "skills/", ".termux/hooks", ".bashrc", ".bash_profile",
     };
     for (int i = 0; i < (int)(sizeof(表) / sizeof(表[0])); i++)
         if (strstr(p, 表[i])) return 1;
@@ -648,12 +650,15 @@ static int 额外危险命令(const char *cmd) {
     static const char *表[] = {
         "| sh", "| bash", "|sh", "|bash", "eval $(", "base64 -d", "| sudo", "/dev/tcp/",
     };
-    char *命 = 命令规范化(cmd);
-    const char *q = 命 ? 命 : cmd;
+    /* 9.1.31：跟 config_is_dangerous 共用同一套解析（命令展开）——
+     * 外面裹了 env / sudo / xargs / sh -c 的，里面那条真命令也要看见。
+     * 解析不了的写法由 config_is_dangerous 里的「不确定」兜住。 */
+    char *展 = 命令展开(cmd, NULL);
+    const char *q = (展 && *展) ? 展 : cmd;
     int 命中 = 0;
     for (int i = 0; i < (int)(sizeof(表) / sizeof(表[0])); i++)
         if (strstr(q, 表[i])) { 命中 = 1; break; }
-    free(命);
+    free(展);
     return 命中;
 }
 
@@ -661,7 +666,8 @@ static int 额外危险命令(const char *cmd) {
 static int 口令点到了(const char *cmd, const char *口) {
     if (!cmd || !口 || !*口) return 0;
     static const char *前缀[] = {
-        "skills/", "配置/", ".termux/hooks", ".bashrc", ".bash_profile", "05-交接/", NULL
+        /* 9.1.31：与 需用户点名() 同步收窄 */
+        "skills/", ".termux/hooks", ".bashrc", ".bash_profile", NULL
     };
     for (int i = 0; 前缀[i]; i++) {
         const char *p = cmd;
@@ -686,7 +692,8 @@ static int 口令点到了(const char *cmd, const char *口) {
 static int Python写点名(const char *code) {
     if (!code || !*code) return 0;
     static const char *目录[] = {
-        "skills/", "配置/", ".termux/hooks", ".bashrc", ".bash_profile", "05-交接/", NULL
+        /* 9.1.31：与 需用户点名() 同步收窄 */
+        "skills/", ".termux/hooks", ".bashrc", ".bash_profile", NULL
     };
     static const char *写标[] = {
         "'w'", "\"w\"", "'a'", "\"a\"", "write", "shutil",
@@ -759,11 +766,39 @@ static char *防注入分派(Session *s, const char *name, cJSON *args) {
     return NULL;
 }
 
+/* 9.1.32：插件命令走的安全判定。
+ * 插件是 Agent 生成的动态能力（插件目录下的 plugin.json），命令里会带
+ * $MXY_PLUGIN_ARGS 之类的变量，所以不能照抄 防注入分派 的「写死命令」那一套；
+ * 但凭据区 / 危险清单 / 内核保护这些硬边界，跟内置工具必须一致。
+ * 判定不了的一律按命中算（命令展开的「不确定」已经由 config_is_dangerous 兜住）。 */
+static char *插件闸(Session *s, const char *cmd) {
+    if (!cmd || !*cmd) return str_dup("插件没有命令，拒绝执行。");
+    Config *cfg = s ? s->cfg : NULL;
+    if (密钥路径(cmd))
+        return str_dup("防注入硬拒：插件命令碰了凭据区，内核不让跑。");
+    if (config_is_dangerous(cfg, cmd) || 额外危险命令(cmd))
+        return str_dup("防注入硬拒：插件命令命中危险动作清单，内核不让跑。");
+    if (cfg && cfg->kernel_lock && kernel_lock_hit(cmd))
+        return str_dup("防注入硬拒：插件命令会改到内核本体，内核不让跑。");
+    return NULL;
+}
+
 char *防注入闸(Session *s, const char *name, cJSON *args) {
-    if (getenv("MXY_KERNEL_UNLOCK")) return NULL;
+    if (kernel_unlock_env()) return NULL;
     const 工具特性 *f = 工具特性查(name);
-    if (!f || !f->防注入) return NULL;
-    return 防注入分派(s, name, args);
+    if (f) {
+        if (!f->防注入) return NULL;
+        return 防注入分派(s, name, args);
+    }
+    /* 9.1.32：插件是运行期生成的动态工具，不在静态特性表里。
+     * 以前这里查不到就直接放行 —— 插件命令能绕过凭据区/危险清单/内核锁。
+     * 现在换成按插件命令过同一套判定。 */
+    {
+        char 命令[1024];
+        if (tools_plugin_cmd(name, 命令, sizeof(命令)))
+            return 插件闸(s, 命令);
+    }
+    return NULL;
 }
 
 /* 会动到系统本身的位置，写这些地方还是要问一句 */

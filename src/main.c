@@ -386,6 +386,8 @@ static void 接口(Config *cfg) {
     kits_scan(cfg);
     kits_load_default(cfg);      /* 默认启用的工具包（含 MCP）在这里就连上 */
 
+    /* 9.1.30：带 --json 时人类说明一行都不打，只留机读 JSON */
+    if (!g_json_mode) {
     printf("MXY 内核接口清单（这些都不用改内核就能用）\n\n");
 
     printf("1. 插件    plugins/<目录>/plugin.json\n");
@@ -438,13 +440,14 @@ static void 接口(Config *cfg) {
     printf("   只取最新一条：堆积的多行会被丢弃，不会连续跑多轮\n");
     printf("   可在 配置/config.txt 用 INBOX = off 整体关闭\n\n");
 
-    printf("11. 结构化输出：mxy -p --json \"问题\"\n");
+    printf("11. 结构化输出：mxy --json -p \"问题\"\n");
     printf("   返回 {ok,session,title,reply,turn,tools,usage,ms}\n\n");
 
     printf("命令行：--工作区/-w  --界面  --配置  --检查/-c  --测试  --统计\n");
     printf("        --接口  --内核  --自检  --工具  --版本/-v  --帮助/-h\n");
     printf("        -p/--一次性 \"问题\"  [--json]\n");
     printf("环境：MXY_CONFIG  MXY_DEBUG  MXY_KERNEL_UNLOCK  MXY_KIT_LOG  MXY_HOOKS\n\n");
+    }
 
     if (g_json_mode) {
         /* 机读模式：外部脚本据此判断这版内核支持什么 */
@@ -455,7 +458,8 @@ static void 接口(Config *cfg) {
                "\"state_file\",\"inbox_fifo\",\"json_output\"]}\n", MXY_VERSION);
     }
 
-    printf("内核保护：%s\n", cfg->kernel_lock ? "已开（改本体会被拦）" : "已关");
+    if (!g_json_mode)
+        printf("内核保护：%s\n", cfg->kernel_lock ? "已开（改本体会被拦）" : "已关");
 }
 
 static void 打印用法(void) {
@@ -748,7 +752,11 @@ static int 解析启动参数(int argc, char **argv, 启动选项 *p, int *退�
         } else if (!strcmp(argv[i], "--工具")) {
             p->要工具 = 1;
         } else if (!strcmp(argv[i], "--一次性") || !strcmp(argv[i], "-p")) {
-            if (i + 1 < argc) p->一次性文本 = argv[++i];
+            /* 9.1.30：下一个参数以 - 开头就是别的开关，不吃它。
+             * `mxy -p --json "问题"` 以前会把 --json 当提示词发出去。
+             * 单个 "-" 算提示词（跟 cat 一样）。 */
+            if (i + 1 < argc && (argv[i + 1][0] != '-' || argv[i + 1][1] == '\0'))
+                p->一次性文本 = argv[++i];
         } else if (!strcmp(argv[i], "--resume")) {
             if (i + 1 < argc) snprintf(g_续接sid, sizeof(g_续接sid), "%s", argv[++i]);
         } else if (!strcmp(argv[i], "--continue")) {
@@ -766,6 +774,17 @@ static int 解析启动参数(int argc, char **argv, 启动选项 *p, int *退�
             打印用法();
             *退出码 = 0;
             return 1;
+        } else if (argv[i][0] != '-' || argv[i][1] == '\0') {
+            /* 9.1.31（F3）：既不是开关、也不是哪个开关的取值的裸词，当提示词。
+             * 以前 `mxy -p --json "问题"` 里那个 "问题" 没有任何分支收：一次性文本
+             * 是空的，于是静默进交互界面 —— 三个模板全写的这个顺序。 */
+            if (!p->一次性文本) {
+                p->一次性文本 = argv[i];
+            } else {
+                fprintf(stderr, "多余的参数：%s\n", argv[i]);
+                *退出码 = 1;
+                return 1;
+            }
         }
     }
     return 0;
@@ -878,6 +897,15 @@ static int 跑子命令(Config *cfg, 启动选项 *p, int *退出码) {
     return 0;
 }
 
+/* 9.1.31：OOM 收尾用的会话指针 + 尽力存盘（util.c 的退出路径会调）。
+ * 尽量不分配：session_save 内部要分配，失败的路径已被 g_mxy_fatal_busy 挡住。 */
+static Session *g_当前会话 = NULL;
+static void OOM存盘(void) {
+    if (!g_当前会话) return;
+    session_repair(g_当前会话);
+    (void)session_save(g_当前会话);
+}
+
 /* 从 main 拆出来的：建目录树 → 配置自检 → 起界面 → 存盘收尾，返回进程退出码 */
 static int 跑界面(Config *cfg) {
     建目录树(cfg->workspace);
@@ -923,6 +951,9 @@ static int 跑界面(Config *cfg) {
     /* 回调要拿到 TUI 指针，否则 AI 回复和工具行显示不出来 */
     sess->cb.ud = ui.tui;
 
+    g_mxy_fatal_cleanup = term_restore_now;   /* 9.1.30：OOM 报错前至少把终端恢复 */
+    g_当前会话 = sess;
+    g_mxy_fatal_save = OOM存盘;               /* 9.1.31：恢复终端后尽力存一次会话 */
     g_llm_tick = ui_tick;   /* 请求进行中也能处理缩屏/状态刷新 */
     g_ui_key = ui_feed_key; /* 思考/执行中打字 = 插话 */
     g_ui_key_unit = ui_key_during_request;
@@ -940,6 +971,8 @@ static int 跑界面(Config *cfg) {
         rc = 1;
     }
     ui_cleanup(&ui);
+    g_mxy_fatal_save = NULL;                  /* 9.1.31：正常收尾了，别再拿旧指针去存 */
+    g_当前会话 = NULL;
     session_free(sess);
     return ui_exit_signal ? 128 + ui_exit_signal : rc;
 }

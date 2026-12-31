@@ -35,6 +35,10 @@ int tool_validate(const char *name, cJSON *args);
 void tools_load_plugins(const Config *cfg);
 int  tools_plugin_count(void);
 
+/* 9.1.32：name 是插件工具吗？是就把它的命令抄进 out（out 可为 NULL）。
+ * 返回 1 = 是插件，0 = 不是。防注入闸靠这个给插件补上安全检查。 */
+int tools_plugin_cmd(const char *name, char *out, size_t n);
+
 /* 生成给模型的工具定义数组（调用方 cJSON_Delete） */
 cJSON *tool_definitions(void);
 

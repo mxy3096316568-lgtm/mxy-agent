@@ -30,10 +30,14 @@ case "${1:-}" in
     *) err "未知参数 $1"; exit 2 ;;
 esac
 CC=""
-if command -v tcc >/dev/null 2>&1; then
-    CC=tcc
-elif command -v clang >/dev/null 2>&1; then
+# 9.1.31（F9）：改成 clang 优先、tcc 兜底。
+# 原来 tcc 排第一，于是有 clang 的机器也走 tcc —— 而 tcc 分支认不了
+# -fstack-protector-strong / -D_FORTIFY_SOURCE=2 / -fPIE -pie，安全加固是缺的。
+# 想强制用 tcc 就显式 CC=tcc。
+if command -v clang >/dev/null 2>&1; then
     CC=clang
+elif command -v tcc >/dev/null 2>&1; then
+    CC=tcc
 elif command -v gcc >/dev/null 2>&1; then
     CC=gcc
 elif command -v cc >/dev/null 2>&1; then
@@ -73,6 +77,11 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 say "编译中…"
 if [ "$CC" = "tcc" ]; then
+    # 9.1.31（F9）：tcc 分支**仅作兜底**，没有 -fstack-protector-strong /
+    # -D_FORTIFY_SOURCE=2 / -fPIE -pie，安全加固不完整。
+    # 正式包请用 clang 分支（9.1.31 起 build.sh 已改成 clang 优先）。
+    # 9.1.30 注：下面这些 -D __builtin_* 与 src/compat.h 里的同名兜底有重叠，
+    # 是 tcc 能脱网编译的前提，故意不改（动它风险大于收益）。
     # tcc 体积只有 clang 的 1/40，编译也快。
     # 但 Termux 的 glibc 头文件按 clang 写的，有些宏 tcc 认不出来，
     # 这里手工补上：INT_MAX（limits.h）、__builtin_*（fortify 和 cJSON 用的）
@@ -91,7 +100,9 @@ if [ "$CC" = "tcc" ]; then
     RC=$?
     grep -viE '^linker:|^WARNING: linker' "$BUILD_LOG" | head -30 || true
 else
+    # 9.1.30：加栈保护 / fortify / PIE（不加 -Werror：现有代码有警告就编不过）
     $CC -Wall -Wextra -std=c11 -O2 -D_GNU_SOURCE \
+        -fstack-protector-strong -D_FORTIFY_SOURCE=2 -fPIE -pie \
         -o "$BUILD_OUT" src/*.c -lm >"$BUILD_LOG" 2>&1
     RC=$?
     head -30 "$BUILD_LOG" || true

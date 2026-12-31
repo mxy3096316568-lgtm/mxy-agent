@@ -153,7 +153,7 @@ int memory_prune_locks(const Config *cfg, int *活锁) {
     int n = 0;
     if (list_dir(dir, &names, &n) != 0) return 0;
 
-    int 删 = 0;
+    int 清 = 0;   /* 9.1.31（F8）：清掉 pid 的锁文件个数（不再删文件） */
     for (int i = 0; i < n; i++) {
         size_t len = strlen(names[i]);
         if (len < 6 || strcmp(names[i] + len - 5, ".lock")) continue;
@@ -185,7 +185,12 @@ int memory_prune_locks(const Config *cfg, int *活锁) {
         long pid = (r > 0) ? strtol(buf, NULL, 10) : -1;
 
         if (!pid_alive(pid)) {
-            if (unlink(path) == 0) 删++;
+            /* 9.1.31（F8）：不再 unlink 锁文件 ——
+             * 只要 unlink，就有「A 持锁时文件被删 → B、C 各持一把同名不同 inode 的锁」
+             * 这条经典竞态（审查 9.1.30 第 8 条）。锁文件的职责只是当互斥载体，
+             * 内容只是给排查用的 pid，所以这里只把 pid 字段清空（truncate 到 0），
+             * 文件留在原地，inode 永远不变。下次拿锁会重写 pid。 */
+            if (ftruncate(fd, 0) == 0) 清++;
         } else if (pid == (long)getpid()) {
             /*
              * pid 是本进程：说明这把锁是这条命令自己刚写的（每次
@@ -199,7 +204,7 @@ int memory_prune_locks(const Config *cfg, int *活锁) {
         close(fd);
     }
     free_list(names, n);
-    return 删;
+    return 清;
 }
 
 /*
@@ -255,22 +260,14 @@ cJSON *memory_load_locked(const Config *cfg, const char *sid, struct stat *versi
     char path[MAX_PATH_LEN * 2];
     if (会话路径(cfg, sid, path, sizeof(path))) return NULL;
 
-    /* 记住锁文件原本在不在：不在的话说明是本函数刚创建的，用完要删掉，
-     * 否则自检每跑一次就给每个会话留一个垃圾锁文件。 */
-    char lock[MAX_PATH_LEN * 2 + 32];
-    int 原本有 = 0;
-    if (snprintf(lock, sizeof(lock), "%s.lock", path) < (int)sizeof(lock)) {
-        原本有 = access(lock, F_OK) == 0;
-    } else {
-        lock[0] = '\0';
-    }
-
+    /*
+     * 9.1.30：这里以前会把自己刚建的 .lock 删掉 —— 删了就会有两个写者
+     * 各锁一个 inode，互斥失效。现在一律留着，复用同一个 inode；
+     * 陈旧锁只在自检开头的 memory_prune_locks() 清一次。
+     */
     int fd = memory_lock_target(path);
     cJSON *root = 宽容加载(cfg, sid);
     memory_unlock_target(fd);
-
-    /* 只在「原本没有 + 锁已释放」时才删，绝不碰别人的锁 */
-    if (!原本有 && lock[0] && fd >= 0) unlink(lock);
 
     /* version 交给调用方时要真实 stat，不能沿用宽容读取里的那次 */
     if (root && version) {
@@ -607,7 +604,9 @@ cJSON *memory_list_sessions(const Config *cfg) {
     int n = 0;
     if (list_dir(dir, &names, &n) != 0) return arr;
 
+    /* 9.1.32：calloc 失败要收手 —— 以前没判空，items[i] 直接写就崩 */
     cJSON **items = calloc((size_t)(n > 0 ? n : 1), sizeof(cJSON *));
+    if (!items) { free_list(names, n); return arr; }
     int 有效 = 0;
 
     for (int i = 0; i < n; i++) {
@@ -623,6 +622,7 @@ cJSON *memory_list_sessions(const Config *cfg) {
         if (!root) continue;
 
         cJSON *item = cJSON_CreateObject();
+        if (!item) { cJSON_Delete(root); continue; }
 
         /* sid = 去掉 .json */
         char sid[256];
@@ -751,14 +751,15 @@ char *memory_read_handoff(const Config *cfg) {
      * 最该看见的内容切掉，而且被切掉的部分不会有任何提示。
      * 现在默认放宽到 12000，并保留 utf8_safe_len() 保证不切出半个汉字。
      */
-    size_t 上限 = (cfg->handoff_max_bytes > 0) ? (size_t)cfg->handoff_max_bytes : 6000;
+    size_t 上限 = (cfg->handoff_max_bytes > 0) ? (size_t)cfg->handoff_max_bytes
+                                               : (size_t)MXY_DEFAULT_HANDOFF_MAX_BYTES;
     if (strlen(content) > 上限) {
         content[utf8_safe_len(content, 上限)] = '\0';
         char *r = str_dup(content);
         free(content);
         StrBuf sb;
         sb_init(&sb);
-        sb_append(&sb, r);
+        sb_append(&sb, r ? r : "");
         sb_printf(&sb, "\n...（交接文档超过 %zu 字节，已截断）", 上限);
         free(r);
         return sb_take(&sb);
