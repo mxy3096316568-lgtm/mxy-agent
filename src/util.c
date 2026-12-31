@@ -44,6 +44,11 @@ void sb_free(StrBuf *sb) {
 /* 9.1.30：OOM 退出前的收尾钩子；main 里指向 term_restore_now，没挂就跳过 */
 void (*g_mxy_fatal_cleanup)(void) = NULL;
 
+/* 9.1.31：OOM 时「恢复终端 → 尽力存一次会话 → 直接退出」。
+ * 已经在收尾里了（收尾自己又 OOM）就只退出，不再递归。 */
+void (*g_mxy_fatal_save)(void) = NULL;
+static int g_mxy_fatal_busy = 0;
+
 void sb_clear(StrBuf *sb) {
     sb->len = 0;
     if (sb->data) sb->data[0] = '\0';
@@ -57,10 +62,18 @@ void sb_reserve(StrBuf *sb, size_t need) {
     if (!p) {
         /* 9.1.30：raw/alt 模式下直接 exit 会把终端留在乱七八糟的状态，
          * 退出前调一次收尾钩子（main 里指向 term_restore_now）。
-         * 用函数指针、不直接调：测试会单独链接 util.c，缺符号就编不过。 */
+         * 用函数指针、不直接调：测试会单独链接 util.c，缺符号就编不过。
+         * 9.1.31：恢复终端后再尽力存一次会话（main 里挂的钩子）。
+         * 收尾本身又遇上分配失败（g_mxy_fatal_busy 已置）就只退出，
+         * 不会递归、不会卡住；这里用 _exit 不走 exit 的 atexit 清理。 */
         fprintf(stderr, "内存不够了\n");
-        if (g_mxy_fatal_cleanup) g_mxy_fatal_cleanup();
-        exit(1);
+        if (!g_mxy_fatal_busy) {
+            g_mxy_fatal_busy = 1;
+            if (g_mxy_fatal_cleanup) g_mxy_fatal_cleanup();
+            if (g_mxy_fatal_save) g_mxy_fatal_save();
+        }
+        fflush(NULL);
+        _exit(1);
     }
     sb->data = p;
     sb->cap = cap;
@@ -735,4 +748,245 @@ char *utf8_清洗(const char *in) {
     }
     out[len] = '\0';
     return out;
+}
+
+
+/* ============================================================
+ * 9.1.31：命令展开 —— 危险判定 / 防注入闸 / 只读判定 共用的一套解析
+ *
+ * 起因（审查 9.1.30）：env rm -r -f / 、sudo -n rm -r -f / 、nohup / time /
+ * exec / command / xargs -0 / find -exec / sh -c '…' / bash -c '…' / eval …
+ * 这些「外面裹一层再干坏事」的写法，以前都能过危险清单和防注入闸。
+ *
+ * 做法：先规范化，再逐段剥掉透明包装词拿真正的命令；能确定里面还有一层
+ * 命令（sh -c / eval / find -exec / xargs）就递归展开；遇上解析不了的写法
+ * （$()、反引号、变量、less 的 ! 转义）把 *不确定 置 1 —— 认不出来不当安全。
+ * ============================================================ */
+
+static int 透明包装词(const char *p, size_t len) {
+    static const char *词[] = {
+        "env", "sudo", "nohup", "time", "exec", "command", "xargs",
+        "builtin", "setsid", "nice", "ionice", "stdbuf", "timeout", NULL
+    };
+    for (int i = 0; 词[i]; i++)
+        if (strlen(词[i]) == len && !strncmp(p, 词[i], len)) return 1;
+    return 0;
+}
+
+/* 一个词的长度：到空白或 shell 分隔符为止 */
+static size_t 命令词长(const char *p) {
+    size_t n = 0;
+    while (p[n] && p[n] != ' ' && p[n] != '\t' && p[n] != '\n' && p[n] != '\r' &&
+           p[n] != ';' && p[n] != '&' && p[n] != '|') n++;
+    return n;
+}
+
+static const char *跳过空白符(const char *p) {
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    return p;
+}
+
+const char *命令剥包装段(const char *seg, int 宽容) {
+    if (!seg) return NULL;
+    const char *p = seg;
+    for (int 层 = 0; 层 < 8; 层++) {
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' ||
+               *p == '(' || *p == '{' || *p == '!') p++;
+        if (!*p) return NULL;
+        size_t len = 命令词长(p);
+        if (len == 0 || len >= 64) return p;
+        if (!透明包装词(p, len)) return p;
+
+        int 是env = (len == 3 && !strncmp(p, "env", 3));
+        int 是timeout = (len == 7 && !strncmp(p, "timeout", 7));
+        const char *q = 跳过空白符(p + len);
+
+        while (*q == '-') {
+            size_t flen = 命令词长(q);
+            if (flen < 2) return NULL;
+            if (!宽容 && !(flen == 2 && (q[1] == 'i' || q[1] == 'n'))) return NULL;
+            q = 跳过空白符(q + flen);
+        }
+        for (;;) {
+            if (!*q) break;
+            size_t tlen = 命令词长(q);
+            if (!宽容 && 是env && memchr(q, '=', tlen) && q[0] != '=' && q[0] != '/')
+                return NULL;              /* env FOO=1 rm … 认不出来，当非只读 */
+            if (宽容 && 是env && memchr(q, '=', tlen) && q[0] != '=' && q[0] != '/') {
+                q = 跳过空白符(q + tlen);
+                continue;
+            }
+            if (宽容 && 是timeout && tlen && isdigit((unsigned char)q[0])) {
+                q = 跳过空白符(q + tlen);
+                continue;
+            }
+            break;
+        }
+        if (!*q) return p;                /* 只有包装词自己，没有后面的命令 */
+        p = q;
+    }
+    return NULL;
+}
+
+/* 取一段里的下一个词（去掉引号），*pp 前进；没有词返回 NULL */
+static char *取命令词(const char **pp) {
+    const char *p = 跳过空白符(*pp);
+    if (!*p) { *pp = p; return NULL; }
+    StrBuf sb;
+    sb_init(&sb);
+    char 引号 = 0;
+    while (*p) {
+        char c = *p;
+        if (引号) {
+            if (c == 引号) { 引号 = 0; p++; continue; }
+            if (c == '\\' && 引号 == '"' && p[1]) { p++; sb_append_char(&sb, *p++); continue; }
+            sb_append_char(&sb, c);
+            p++;
+            continue;
+        }
+        if (c == '\'' || c == '"') { 引号 = c; p++; continue; }
+        if (c == '\\' && p[1]) { p++; sb_append_char(&sb, *p++); continue; }
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ';' ||
+            c == '|' || c == '&') break;
+        sb_append_char(&sb, c);
+        p++;
+    }
+    *pp = p;
+    return sb_take(&sb);
+}
+
+/* 去掉引号、内容留着：rm '-rf' / → rm -rf / */
+static char *去引号串(const char *s) {
+    StrBuf sb;
+    sb_init(&sb);
+    for (const char *p = s ? s : ""; *p; p++)
+        if (*p != '\'' && *p != '"') sb_append_char(&sb, *p);
+    return sb_take(&sb);
+}
+
+/* sh / bash / /bin/sh 这类外壳 */
+static int 是外壳词(const char *w) {
+    static const char *词[] = {"sh", "bash", "zsh", "dash", "ash", "ksh", "mksh", NULL};
+    const char *b = w;
+    for (const char *p = w; *p; p++)
+        if (*p == '/') b = p + 1;
+    for (int i = 0; 词[i]; i++)
+        if (!strcmp(b, 词[i])) return 1;
+    return 0;
+}
+
+static void 展开串(StrBuf *out, const char *cmd, int 深度, int *不确定);
+
+/* 展开一段命令（已经按 ; | & 换行切好的） */
+static void 展开段(StrBuf *out, const char *seg, int 深度, int *不确定) {
+    const char *p = seg;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' ||
+           *p == '(' || *p == '{' || *p == '!') p++;
+    if (!*p) return;
+    if (strstr(seg, "$(") || strchr(seg, '`') || strstr(seg, "${")) {
+        if (不确定) *不确定 = 1;
+    }
+    const char *真 = 命令剥包装段(seg, 1);
+    if (!真 || !*真) { if (不确定) *不确定 = 1; return; }
+    sb_append(out, 真);
+    sb_append_char(out, '\n');
+    if (深度 >= 4) return;
+
+    const char *q = 真;
+    char *首 = 取命令词(&q);
+    if (!首) return;
+
+    if (是外壳词(首)) {
+        for (;;) {
+            char *t = 取命令词(&q);
+            if (!t) break;
+            int 带c = (t[0] == '-' && t[1] != '-' && strchr(t + 1, 'c') != NULL);
+            free(t);
+            if (带c) {
+                char *内 = 取命令词(&q);
+                if (内) { 展开串(out, 内, 深度 + 1, 不确定); free(内); }
+                break;
+            }
+        }
+    } else if (!strcmp(首, "eval")) {
+        char *内 = 去引号串(q);
+        if (*内) 展开串(out, 内, 深度 + 1, 不确定);
+        free(内);
+    } else if (!strcmp(首, "find")) {
+        for (;;) {
+            char *t = 取命令词(&q);
+            if (!t) break;
+            int 是exec = (!strcmp(t, "-exec") || !strcmp(t, "-execdir"));
+            free(t);
+            if (!是exec) continue;
+            StrBuf 内;
+            sb_init(&内);
+            for (;;) {
+                const char *前 = q;
+                char *a = 取命令词(&q);
+                if (!a) break;
+                if (!strcmp(a, ";") || !strcmp(a, "+")) { free(a); break; }
+                if (内.len) sb_append_char(&内, ' ');
+                sb_append(&内, a);
+                free(a);
+                if (q == 前) break;
+            }
+            if (内.len) 展开串(out, 内.data, 深度 + 1, 不确定);
+            sb_free(&内);
+        }
+    } else if (!strcmp(首, "less") || !strcmp(首, "more")) {
+        /* less +!rm … / :!sh 这类 shell 转义：解析不了，按危险算 */
+        if (strchr(seg, '!')) { if (不确定) *不确定 = 1; }
+    }
+    free(首);
+}
+
+/* 规范化 → 逐段展开（深度受限，避免自引用死循环） */
+static void 展开串(StrBuf *out, const char *cmd, int 深度, int *不确定) {
+    char *norm = 命令规范化(cmd);
+    const char *base = (norm && *norm) ? norm : cmd;
+    if (!base || !*base) { free(norm); return; }
+    sb_append(out, base);
+    sb_append_char(out, '\n');
+    if (深度 < 4) {
+        char *copy = str_dup(base);
+        if (copy) {
+            char *seg = copy;
+            for (;;) {
+                char *nxt = NULL;
+                for (char *q = seg; *q; q++) {
+                    if (*q == ';' || *q == '\n' || *q == '|' || *q == '&') {
+                        *q = '\0';
+                        nxt = q + 1;
+                        break;
+                    }
+                }
+                展开段(out, seg, 深度 + 1, 不确定);
+                if (!nxt) break;
+                seg = nxt;
+            }
+            free(copy);
+        }
+    }
+    free(norm);
+}
+
+char *命令展开(const char *cmd, int *不确定) {
+    if (不确定) *不确定 = 0;
+    if (!cmd || !*cmd) return str_dup("");
+    StrBuf out;
+    sb_init(&out);
+    展开串(&out, cmd, 0, 不确定);
+    /* 引号拆字的写法（r''m -rf /、rm '-rf' /）：去引号再规范化补一行 */
+    char *去 = 去引号串(cmd);
+    if (去 && *去) {
+        char *norm = 命令规范化(去);
+        if (norm && *norm && !(out.data && strstr(out.data, norm))) {
+            sb_append(&out, norm);
+            sb_append_char(&out, '\n');
+        }
+        free(norm);
+    }
+    free(去);
+    return sb_take(&out);
 }

@@ -24,6 +24,10 @@ typedef struct {
 /* 9.1.30：致命退出（OOM）前收拾现场的钩子，main 里挂上 term_restore_now */
 extern void (*g_mxy_fatal_cleanup)(void);
 
+/* 9.1.31：恢复终端之后、退出之前，尽力保存一次当前会话（main 里挂上）。
+ * 没挂就跳过；挂上的函数自己也不能再靠分配内存。 */
+extern void (*g_mxy_fatal_save)(void);
+
 void  sb_init(StrBuf *sb);
 void  sb_free(StrBuf *sb);
 void  sb_clear(StrBuf *sb);
@@ -77,6 +81,29 @@ char *str_lower_dup(const char *s);
  * 返回新分配的字符串，调用方 free。
  */
 char *命令规范化(const char *cmd);
+
+/*
+ * 9.1.31：剥掉段首的透明包装词（env / sudo / nohup / time / exec / command /
+ * xargs / builtin / setsid / nice / ionice / stdbuf / timeout），返回真实命令
+ * 起始位置（指向 seg 内部）。
+ *
+ * 宽容=0：只认 -i / -n 这种干净单开关，认不出就返回 NULL —— 只读判定用，
+ *         宁可判成非只读。
+ * 宽容=1：跳过所有开关（带值的开关连值一起跳）、env 的 VAR=赋值、timeout
+ *         的时长 —— 危险判定用，尽量往里看。
+ * 返回 NULL = 剥不掉，或剥完没有真实命令。
+ */
+const char *命令剥包装段(const char *seg, int 宽容);
+
+/*
+ * 9.1.31：把一条命令「展开」成多行文本：
+ *   规范化原文 + 去引号版 + 每段剥掉包装词后的真命令 + 递归进去的内层命令
+ *   （sh -c '…' / eval / find -exec）。
+ * 危险命令判定（config.c）和防注入闸（guard.c）共用这一份解析。
+ * *不确定（可为 NULL）：1 = 有认不出的写法（$()、反引号、变量、less 的 !），
+ * 调用方要把它当「危险/不放行」。返回值要 free。
+ */
+char *命令展开(const char *cmd, int *不确定);
 
 /* 把 s 里所有 from 换成 to，返回新分配的字符串 */
 char *str_replace_all(const char *s, const char *from, const char *to);

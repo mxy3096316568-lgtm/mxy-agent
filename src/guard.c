@@ -650,12 +650,15 @@ static int 额外危险命令(const char *cmd) {
     static const char *表[] = {
         "| sh", "| bash", "|sh", "|bash", "eval $(", "base64 -d", "| sudo", "/dev/tcp/",
     };
-    char *命 = 命令规范化(cmd);
-    const char *q = 命 ? 命 : cmd;
+    /* 9.1.31：跟 config_is_dangerous 共用同一套解析（命令展开）——
+     * 外面裹了 env / sudo / xargs / sh -c 的，里面那条真命令也要看见。
+     * 解析不了的写法由 config_is_dangerous 里的「不确定」兜住。 */
+    char *展 = 命令展开(cmd, NULL);
+    const char *q = (展 && *展) ? 展 : cmd;
     int 命中 = 0;
     for (int i = 0; i < (int)(sizeof(表) / sizeof(表[0])); i++)
         if (strstr(q, 表[i])) { 命中 = 1; break; }
-    free(命);
+    free(展);
     return 命中;
 }
 

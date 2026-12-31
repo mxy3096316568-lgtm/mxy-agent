@@ -29,6 +29,12 @@
 #include <time.h>
 #include <unistd.h>
 
+/* 9.1.31：整段响应的总量上限。原来只有单行 16MiB 一道，服务端一行行慢慢
+ * 喷也能把内存吃光。超了直接中止请求（llm_chat 里杀掉 curl 进程组）。 */
+#define 流原始总量上限    (64u * 1024 * 1024)   /* 读到的原始 SSE 字节 */
+#define 流正文总量上限    (32u * 1024 * 1024)   /* 累计 正文 + 思考 */
+#define 流参数总量上限    (8u  * 1024 * 1024)   /* 累计 工具调用参数 */
+
 volatile int g_llm_abort = 0;
 volatile int g_llm_abort_reason = 0;
 void (*g_llm_tick)(void) = NULL;
@@ -523,6 +529,12 @@ static int 处理增量(cJSON *chunk, LLMResult *r, int *finished,
                 *已见首字 = 1;
             }
             sb_append(&r->thinking, rc->valuestring);
+            if (r->thinking.len + r->content.len > 流正文总量上限) {
+                snprintf(r->error, sizeof(r->error),
+                         "流式正文超过总量上限 %u MiB，已中止",
+                         (unsigned)(流正文总量上限 / (1024 * 1024)));
+                return 0;
+            }
             if (on_thinking) on_thinking(rc->valuestring, ud);
         }
 
@@ -534,6 +546,12 @@ static int 处理增量(cJSON *chunk, LLMResult *r, int *finished,
                 *已见首字 = 1;
             }
             sb_append(&r->content, ct->valuestring);
+            if (r->thinking.len + r->content.len > 流正文总量上限) {
+                snprintf(r->error, sizeof(r->error),
+                         "流式正文超过总量上限 %u MiB，已中止",
+                         (unsigned)(流正文总量上限 / (1024 * 1024)));
+                return 0;
+            }
             if (on_content) on_content(ct->valuestring, ud);
         }
 
@@ -570,6 +588,12 @@ static int 处理增量(cJSON *chunk, LLMResult *r, int *finished,
                     if (args && !cJSON_IsString(args)) return 0;
                     if (cJSON_IsString(args) && args->valuestring) {
                         sb_append(&call->arguments, args->valuestring);
+                        if (call->arguments.len > 流参数总量上限) {
+                            snprintf(r->error, sizeof(r->error),
+                                     "工具调用参数超过总量上限 %u MiB，已中止",
+                                     (unsigned)(流参数总量上限 / (1024 * 1024)));
+                            return 0;
+                        }
                     }
                 }
             }
@@ -745,6 +769,7 @@ static void 处理用量(cJSON *chunk, LLMResult *r) {
 static void 读流循环(FILE *fp, LLMResult *out, int *done, int *finished, int *http_code,
                     StrBuf *line, StrBuf *原始, int *已见首字, int 能读键盘, double 开始,
                     void (*on_thinking)(const char *, void *), void (*on_content)(const char *, void *), void *ud) {
+    size_t 已读字节 = 0;   /* 9.1.31：整段原始流的总量计数 */
     while (1) {
         if (g_llm_abort) {
             snprintf(out->error, sizeof(out->error), "已中断");
@@ -800,6 +825,13 @@ static void 读流循环(FILE *fp, LLMResult *out, int *done, int *finished, int
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) {
             if (n < 0 || line->len) snprintf(out->error, sizeof(out->error), "流式响应中途断开");
+            break;
+        }
+        已读字节 += (size_t)n;
+        if (已读字节 > 流原始总量上限) {
+            snprintf(out->error, sizeof(out->error),
+                     "流式响应超过总量上限 %u MiB，已中止",
+                     (unsigned)(流原始总量上限 / (1024 * 1024)));
             break;
         }
         for (ssize_t start = 0; start < n && !g_llm_abort; ) {

@@ -897,6 +897,15 @@ static int 跑子命令(Config *cfg, 启动选项 *p, int *退出码) {
     return 0;
 }
 
+/* 9.1.31：OOM 收尾用的会话指针 + 尽力存盘（util.c 的退出路径会调）。
+ * 尽量不分配：session_save 内部要分配，失败的路径已被 g_mxy_fatal_busy 挡住。 */
+static Session *g_当前会话 = NULL;
+static void OOM存盘(void) {
+    if (!g_当前会话) return;
+    session_repair(g_当前会话);
+    (void)session_save(g_当前会话);
+}
+
 /* 从 main 拆出来的：建目录树 → 配置自检 → 起界面 → 存盘收尾，返回进程退出码 */
 static int 跑界面(Config *cfg) {
     建目录树(cfg->workspace);
@@ -943,6 +952,8 @@ static int 跑界面(Config *cfg) {
     sess->cb.ud = ui.tui;
 
     g_mxy_fatal_cleanup = term_restore_now;   /* 9.1.30：OOM 报错前至少把终端恢复 */
+    g_当前会话 = sess;
+    g_mxy_fatal_save = OOM存盘;               /* 9.1.31：恢复终端后尽力存一次会话 */
     g_llm_tick = ui_tick;   /* 请求进行中也能处理缩屏/状态刷新 */
     g_ui_key = ui_feed_key; /* 思考/执行中打字 = 插话 */
     g_ui_key_unit = ui_key_during_request;
@@ -960,6 +971,8 @@ static int 跑界面(Config *cfg) {
         rc = 1;
     }
     ui_cleanup(&ui);
+    g_mxy_fatal_save = NULL;                  /* 9.1.31：正常收尾了，别再拿旧指针去存 */
+    g_当前会话 = NULL;
     session_free(sess);
     return ui_exit_signal ? 128 + ui_exit_signal : rc;
 }
